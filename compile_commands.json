@@ -1,0 +1,66 @@
+[
+    {
+        "arguments": [
+            "/home/ding/tspi/linux/buildroot/output/rockchip_rk3566/host/bin/aarch64-buildroot-linux-gnu-gcc",
+            "-c",
+            "-Wall",
+            "-Wextra",
+            "-O2",
+            "-pthread",
+            "--sysroot=/home/ding/tspi/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot",
+            "-o",
+            "camera_capture.o",
+            "camera_capture.c"
+        ],
+        "directory": "/home/ding/tspi/linux_use/rk3566_capture_thread_project",
+        "file": "camera_capture.c"
+    },
+    {
+        "arguments": [
+            "/home/ding/tspi/linux/buildroot/output/rockchip_rk3566/host/bin/aarch64-buildroot-linux-gnu-gcc",
+            "-c",
+            "-Wall",
+            "-Wextra",
+            "-O2",
+            "-pthread",
+            "--sysroot=/home/ding/tspi/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot",
+            "-o",
+            "main.o",
+            "main.c"
+        ],
+        "directory": "/home/ding/tspi/linux_use/rk3566_capture_thread_project",
+        "file": "main.c"
+    },
+    {
+        "arguments": [
+            "/home/ding/tspi/linux/buildroot/output/rockchip_rk3566/host/bin/aarch64-buildroot-linux-gnu-gcc",
+            "-c",
+            "-Wall",
+            "-Wextra",
+            "-O2",
+            "-pthread",
+            "--sysroot=/home/ding/tspi/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot",
+            "-o",
+            "frame_queue.o",
+            "frame_queue.c"
+        ],
+        "directory": "/home/ding/tspi/linux_use/rk3566_capture_thread_project",
+        "file": "frame_queue.c"
+    },
+    {
+        "arguments": [
+            "/home/ding/tspi/linux/buildroot/output/rockchip_rk3566/host/bin/aarch64-buildroot-linux-gnu-gcc",
+            "-c",
+            "-Wall",
+            "-Wextra",
+            "-O2",
+            "-pthread",
+            "--sysroot=/home/ding/tspi/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot",
+            "-o",
+            "udp_streamer.o",
+            "udp_streamer.c"
+        ],
+        "directory": "/home/ding/tspi/linux_use/rk3566_capture_thread_project",
+        "file": "udp_streamer.c"
+    }
+]
