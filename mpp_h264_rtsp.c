@@ -1,0 +1,635 @@
+#include "mpp_h264_rtsp.h"
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <linux/videodev2.h>
+
+#include <mpp_meta.h>
+
+#define MPP_ALIGN_16(x) (((x) + 15) & (~15))
+
+/*
+ * mpp_ret_ok
+ * 统一检查 MPP_RET，失败时打印当前操作名，减少重复错误处理。
+ */
+static int mpp_ret_ok(MPP_RET ret, const char *what)
+{
+    if (ret == MPP_OK) {
+        return 0;
+    }
+
+    fprintf(stderr, "mpp_h264_rtsp: %s failed, ret=%d\n", what, ret);
+    return -1;
+}
+
+static void mpp_h264_rtsp_request_idr_cb(void *opaque)
+{
+    mpp_h264_rtsp_t *streamer = (mpp_h264_rtsp_t *)opaque;
+
+    if (!streamer || !streamer->idr_mutex_initialized) {
+        return;
+    }
+
+    pthread_mutex_lock(&streamer->idr_mutex);
+    streamer->idr_request_pending = 1;
+    streamer->idr_debug_frames_remaining = 60;
+    pthread_mutex_unlock(&streamer->idr_mutex);
+
+    fprintf(stderr, "mpp_h264_rtsp: IDR requested after RTSP PLAY\n");
+}
+
+static int mpp_h264_rtsp_take_idr_request(mpp_h264_rtsp_t *streamer)
+{
+    int pending = 0;
+
+    if (!streamer || !streamer->idr_mutex_initialized) {
+        return 0;
+    }
+
+    pthread_mutex_lock(&streamer->idr_mutex);
+    pending = streamer->idr_request_pending;
+    streamer->idr_request_pending = 0;
+    pthread_mutex_unlock(&streamer->idr_mutex);
+
+    return pending;
+}
+
+static int mpp_h264_rtsp_take_debug_frame(mpp_h264_rtsp_t *streamer)
+{
+    int enabled = 0;
+
+    if (!streamer || !streamer->idr_mutex_initialized) {
+        return 0;
+    }
+
+    pthread_mutex_lock(&streamer->idr_mutex);
+    if (streamer->idr_debug_frames_remaining > 0) {
+        streamer->idr_debug_frames_remaining--;
+        enabled = 1;
+    }
+    pthread_mutex_unlock(&streamer->idr_mutex);
+
+    return enabled;
+}
+
+static void deinit_encoder(mpp_h264_rtsp_t *streamer)
+{
+    if (!streamer) {
+        return;
+    }
+
+    if (streamer->enc_cfg) {
+        mpp_enc_cfg_deinit(streamer->enc_cfg);
+        streamer->enc_cfg = NULL;
+    }
+
+    if (streamer->frame_group) {
+        mpp_buffer_group_put(streamer->frame_group);
+        streamer->frame_group = NULL;
+    }
+
+    if (streamer->ctx) {
+        mpp_destroy(streamer->ctx);
+        streamer->ctx = NULL;
+        streamer->mpi = NULL;
+    }
+}
+
+static const uint8_t *find_h264_start_code(const uint8_t *data,
+                                           const uint8_t *end,
+                                           int *start_code_size)
+{
+    const uint8_t *p = data;
+
+    while (p + 3 <= end) {
+        if (p[0] == 0x00 && p[1] == 0x00 && p[2] == 0x01) {
+            *start_code_size = 3;
+            return p;
+        }
+        if (p + 4 <= end && p[0] == 0x00 && p[1] == 0x00 &&
+            p[2] == 0x00 && p[3] == 0x01) {
+            *start_code_size = 4;
+            return p;
+        }
+        p++;
+    }
+
+    return NULL;
+}
+
+static void debug_h264_packet_nals(const uint8_t *data, size_t size)
+{
+    const uint8_t *end = data + size;
+    const uint8_t *p = data;
+    int nal_count = 0;
+    int saw_idr = 0;
+
+    while (p < end) {
+        int start_size = 0;
+        const uint8_t *start = find_h264_start_code(p, end, &start_size);
+        if (!start) {
+            if (nal_count == 0 && p < end) {
+                uint8_t nal_type = p[0] & 0x1f;
+                fprintf(stderr, "mpp_h264_rtsp: debug packet raw_nal type=%u size=%zu\n",
+                        (unsigned int)nal_type,
+                        size);
+            }
+            break;
+        }
+
+        const uint8_t *nal = start + start_size;
+        int next_start_size = 0;
+        const uint8_t *next = find_h264_start_code(nal, end, &next_start_size);
+        const uint8_t *nal_end = next ? next : end;
+
+        while (nal_end > nal && nal_end[-1] == 0x00) {
+            nal_end--;
+        }
+
+        if (nal < nal_end) {
+            uint8_t nal_type = nal[0] & 0x1f;
+            nal_count++;
+            if (nal_type == 5) {
+                saw_idr = 1;
+            }
+            fprintf(stderr,
+                    "mpp_h264_rtsp: debug packet nal[%d] type=%u size=%zu\n",
+                    nal_count,
+                    (unsigned int)nal_type,
+                    (size_t)(nal_end - nal));
+        }
+
+        p = nal_end;
+    }
+
+    fprintf(stderr,
+            "mpp_h264_rtsp: debug packet summary nal_count=%d saw_idr=%s\n",
+            nal_count,
+            saw_idr ? "yes" : "no");
+}
+
+/*
+ * configure_encoder
+ * 配置 MPP H.264 编码参数，包括 NV12 输入、CBR 码控、帧率、GOP 和 profile。
+ */
+static int configure_encoder(mpp_h264_rtsp_t *streamer)
+{
+    MPP_RET ret;
+
+    ret = mpp_enc_cfg_init(&streamer->enc_cfg);
+    if (mpp_ret_ok(ret, "mpp_enc_cfg_init") < 0) {
+        return -1;
+    }
+
+    ret = streamer->mpi->control(streamer->ctx, MPP_ENC_GET_CFG, streamer->enc_cfg);
+    if (mpp_ret_ok(ret, "MPP_ENC_GET_CFG") < 0) {
+        return -1;
+    }
+
+    mpp_enc_cfg_set_s32(streamer->enc_cfg, "prep:width", streamer->width);
+    mpp_enc_cfg_set_s32(streamer->enc_cfg, "prep:height", streamer->height);
+    mpp_enc_cfg_set_s32(streamer->enc_cfg, "prep:hor_stride", streamer->hor_stride);
+    mpp_enc_cfg_set_s32(streamer->enc_cfg, "prep:ver_stride", streamer->ver_stride);
+    mpp_enc_cfg_set_s32(streamer->enc_cfg, "prep:format", MPP_FMT_YUV420SP);
+
+    mpp_enc_cfg_set_s32(streamer->enc_cfg, "rc:mode", MPP_ENC_RC_MODE_CBR);
+    mpp_enc_cfg_set_s32(streamer->enc_cfg, "rc:bps_target", streamer->bitrate);
+    mpp_enc_cfg_set_s32(streamer->enc_cfg, "rc:bps_max", streamer->bitrate * 17 / 16);
+    mpp_enc_cfg_set_s32(streamer->enc_cfg, "rc:bps_min", streamer->bitrate * 15 / 16);
+    mpp_enc_cfg_set_s32(streamer->enc_cfg, "rc:fps_in_flex", 0);
+    mpp_enc_cfg_set_s32(streamer->enc_cfg, "rc:fps_in_num", streamer->fps);
+    mpp_enc_cfg_set_s32(streamer->enc_cfg, "rc:fps_in_denorm", 1);
+    mpp_enc_cfg_set_s32(streamer->enc_cfg, "rc:fps_out_flex", 0);
+    mpp_enc_cfg_set_s32(streamer->enc_cfg, "rc:fps_out_num", streamer->fps);
+    mpp_enc_cfg_set_s32(streamer->enc_cfg, "rc:fps_out_denorm", 1);
+    mpp_enc_cfg_set_s32(streamer->enc_cfg, "rc:gop", streamer->fps * 2);
+
+    mpp_enc_cfg_set_s32(streamer->enc_cfg, "codec:type", MPP_VIDEO_CodingAVC);
+    mpp_enc_cfg_set_s32(streamer->enc_cfg, "h264:profile", 100);
+    mpp_enc_cfg_set_s32(streamer->enc_cfg, "h264:level", 40);
+    mpp_enc_cfg_set_s32(streamer->enc_cfg, "h264:cabac_en", 1);
+    mpp_enc_cfg_set_s32(streamer->enc_cfg, "h264:cabac_idc", 0);
+    mpp_enc_cfg_set_s32(streamer->enc_cfg, "h264:trans8x8", 1);
+
+    ret = streamer->mpi->control(streamer->ctx, MPP_ENC_SET_CFG, streamer->enc_cfg);
+    if (mpp_ret_ok(ret, "MPP_ENC_SET_CFG") < 0) {
+        return -1;
+    }
+
+    MppEncHeaderMode header_mode = MPP_ENC_HEADER_MODE_EACH_IDR;
+    ret = streamer->mpi->control(streamer->ctx, MPP_ENC_SET_HEADER_MODE, &header_mode);
+    if (ret == MPP_OK) {
+        fprintf(stderr, "mpp_h264_rtsp: encoder will attach SPS/PPS on each IDR\n");
+    } else {
+        fprintf(stderr, "mpp_h264_rtsp: warning: MPP_ENC_SET_HEADER_MODE failed, ret=%d\n", ret);
+    }
+
+    return 0;
+}
+
+/*
+ * init_encoder
+ * 创建 MPP 编码上下文，初始化 AVC 编码器，并申请输入帧 buffer group。
+ */
+static int init_encoder(mpp_h264_rtsp_t *streamer)
+{
+    MPP_RET ret;
+
+    ret = mpp_create(&streamer->ctx, &streamer->mpi);
+    if (mpp_ret_ok(ret, "mpp_create") < 0) {
+        return -1;
+    }
+
+    ret = mpp_init(streamer->ctx, MPP_CTX_ENC, MPP_VIDEO_CodingAVC);
+    if (mpp_ret_ok(ret, "mpp_init") < 0) {
+        return -1;
+    }
+
+    if (configure_encoder(streamer) < 0) {
+        return -1;
+    }
+
+    ret = mpp_buffer_group_get_internal(&streamer->frame_group, MPP_BUFFER_TYPE_ION);
+    if (mpp_ret_ok(ret, "mpp_buffer_group_get_internal") < 0) {
+        return -1;
+    }
+
+    return 0;
+}
+
+static int reset_encoder_for_idr(mpp_h264_rtsp_t *streamer)
+{
+    MPP_RET ret;
+
+    if (!streamer) {
+        return -1;
+    }
+
+    if (!streamer->ctx || !streamer->mpi || !streamer->mpi->reset) {
+        fprintf(stderr, "mpp_h264_rtsp: warning: encoder reset unavailable\n");
+        return -1;
+    }
+
+    ret = streamer->mpi->reset(streamer->ctx);
+    if (ret != MPP_OK) {
+        streamer->encode_errors++;
+        fprintf(stderr, "mpp_h264_rtsp: warning: encoder reset failed, ret=%d\n", ret);
+        return -1;
+    }
+
+    fprintf(stderr, "mpp_h264_rtsp: encoder reset for RTSP PLAY IDR\n");
+    return 0;
+}
+
+/*
+ * read_encoder_extra_data
+ * 读取编码器输出的 SPS/PPS extra data，供 RTSP SDP 描述使用。
+ */
+static int read_encoder_extra_data(mpp_h264_rtsp_t *streamer,
+                                   uint8_t **out_data,
+                                   size_t *out_size)
+{
+    MppPacket packet = NULL;
+    MPP_RET ret;
+
+    if (!out_data || !out_size) {
+        return -1;
+    }
+
+    *out_data = NULL;
+    *out_size = 0;
+
+    ret = streamer->mpi->control(streamer->ctx, MPP_ENC_GET_EXTRA_INFO, &packet);
+    if (ret != MPP_OK || !packet) {
+        fprintf(stderr, "mpp_h264_rtsp: warning: cannot get encoder extra info, ret=%d\n", ret);
+        return 0;
+    }
+
+    void *pos = mpp_packet_get_pos(packet);
+    size_t len = mpp_packet_get_length(packet);
+    if (pos && len > 0) {
+        uint8_t *copy = malloc(len);
+        if (!copy) {
+            perror("mpp_h264_rtsp malloc extra_data");
+            mpp_packet_deinit(&packet);
+            return -1;
+        }
+        memcpy(copy, pos, len);
+        *out_data = copy;
+        *out_size = len;
+    }
+
+    mpp_packet_deinit(&packet);
+    return 0;
+}
+
+/*
+ * mpp_h264_rtsp_init
+ * 初始化 MPP 编码器和 RTSP 服务；宽高必须来自实际摄像头输出格式。
+ */
+int mpp_h264_rtsp_init(mpp_h264_rtsp_t *streamer,
+                       const mpp_h264_rtsp_config_t *cfg)
+{
+    if (!streamer || !cfg || cfg->width <= 0 || cfg->height <= 0) {
+        return -1;
+    }
+
+    memset(streamer, 0, sizeof(*streamer));
+    streamer->width = cfg->width;
+    streamer->height = cfg->height;
+    streamer->hor_stride = MPP_ALIGN_16(cfg->width);
+    streamer->ver_stride = MPP_ALIGN_16(cfg->height);
+    streamer->fps = cfg->fps > 0 ? cfg->fps : 30;
+    streamer->bitrate = cfg->bitrate > 0 ? cfg->bitrate : 4000000;
+    streamer->frame_size = (size_t)streamer->hor_stride * (size_t)streamer->ver_stride * 3 / 2;
+
+    if (pthread_mutex_init(&streamer->idr_mutex, NULL) == 0) {
+        streamer->idr_mutex_initialized = 1;
+    } else {
+        perror("mpp_h264_rtsp pthread_mutex_init idr");
+        return -1;
+    }
+
+    if (init_encoder(streamer) < 0) {
+        mpp_h264_rtsp_deinit(streamer);
+        return -1;
+    }
+
+    uint8_t *extra_data = NULL;
+    size_t extra_data_size = 0;
+    if (read_encoder_extra_data(streamer, &extra_data, &extra_data_size) < 0) {
+        mpp_h264_rtsp_deinit(streamer);
+        return -1;
+    }
+
+    rtsp_h264_server_config_t rtsp_cfg = {
+        .port = cfg->rtsp_port > 0 ? cfg->rtsp_port : 8554,
+        .path = cfg->rtsp_path ? cfg->rtsp_path : "live",
+        .fps = streamer->fps,
+        .extra_data = extra_data,
+        .extra_data_size = extra_data_size,
+        .request_idr = mpp_h264_rtsp_request_idr_cb,
+        .request_idr_opaque = streamer,
+    };
+
+    int ret = rtsp_h264_server_init(&streamer->rtsp_server, &rtsp_cfg);
+    free(extra_data);
+
+    if (ret < 0) {
+        mpp_h264_rtsp_deinit(streamer);
+        return -1;
+    }
+
+    fprintf(stderr,
+            "mpp_h264_rtsp: %dx%d@%d bitrate=%d stride=%dx%d\n",
+            streamer->width,
+            streamer->height,
+            streamer->fps,
+            streamer->bitrate,
+            streamer->hor_stride,
+            streamer->ver_stride);
+
+    return 0;
+}
+
+/*
+ * encode_one_packet
+ * 从 MPP 编码器取一个 H.264 packet，并交给 RTSP/RTP 层发送。
+ */
+static int encode_one_packet(mpp_h264_rtsp_t *streamer)
+{
+    MppPacket packet = NULL;
+    int debug = mpp_h264_rtsp_take_debug_frame(streamer);
+    MPP_RET ret = streamer->mpi->encode_get_packet(streamer->ctx, &packet);
+
+    if (ret != MPP_OK) {
+        streamer->encode_errors++;
+        fprintf(stderr, "mpp_h264_rtsp: encode_get_packet failed, ret=%d\n", ret);
+        return -1;
+    }
+
+    if (!packet) {
+        if (debug) {
+            fprintf(stderr,
+                    "mpp_h264_rtsp: debug encode_get_packet returned no packet frames_in=%lu\n",
+                    streamer->frames_in);
+        }
+        return 0;
+    }
+
+    void *pos = mpp_packet_get_pos(packet);
+    size_t len = mpp_packet_get_length(packet);
+    MppMeta packet_meta = mpp_packet_get_meta(packet);
+    RK_S32 output_intra = -1;
+
+    if (packet_meta) {
+        mpp_meta_get_s32(packet_meta, KEY_OUTPUT_INTRA, &output_intra);
+    }
+
+    if (debug) {
+        fprintf(stderr,
+                "mpp_h264_rtsp: debug encode_get_packet packet len=%zu pos=%p frames_in=%lu output_intra=%d\n",
+                len,
+                pos,
+                streamer->frames_in,
+                output_intra);
+    }
+    if (pos && len > 0) {
+        if (debug) {
+            debug_h264_packet_nals((const uint8_t *)pos, len);
+        }
+        rtsp_h264_server_send_h264(&streamer->rtsp_server, pos, len);
+        streamer->packets_out++;
+    }
+
+    mpp_packet_deinit(&packet);
+    return 0;
+}
+
+/*
+ * copy_nv12_to_mpp_buffer
+ * 将采集得到的 NV12 数据复制到 MPP buffer；必要时按 hor/ver stride 补齐。
+ */
+static int copy_nv12_to_mpp_buffer(mpp_h264_rtsp_t *streamer,
+                                   void *dst,
+                                   const video_frame_t *frame)
+{
+    size_t compact_size = (size_t)streamer->width * (size_t)streamer->height * 3 / 2;
+
+    if (frame->size >= streamer->frame_size) {
+        memcpy(dst, frame->data, streamer->frame_size);
+        return 0;
+    }
+
+    if (frame->size < compact_size) {
+        fprintf(stderr,
+                "mpp_h264_rtsp: frame too small, got=%zu need_at_least=%zu\n",
+                frame->size,
+                compact_size);
+        return -1;
+    }
+
+    memset(dst, 0, streamer->frame_size);
+
+    const uint8_t *src_y = frame->data;
+    const uint8_t *src_uv = frame->data + (size_t)streamer->width * (size_t)streamer->height;
+    uint8_t *dst_y = (uint8_t *)dst;
+    uint8_t *dst_uv = dst_y + (size_t)streamer->hor_stride * (size_t)streamer->ver_stride;
+
+    for (int row = 0; row < streamer->height; row++) {
+        memcpy(dst_y + (size_t)row * (size_t)streamer->hor_stride,
+               src_y + (size_t)row * (size_t)streamer->width,
+               (size_t)streamer->width);
+    }
+
+    for (int row = 0; row < streamer->height / 2; row++) {
+        memcpy(dst_uv + (size_t)row * (size_t)streamer->hor_stride,
+               src_uv + (size_t)row * (size_t)streamer->width,
+               (size_t)streamer->width);
+    }
+
+    return 0;
+}
+
+/*
+ * mpp_h264_rtsp_send_frame
+ * 校验输入 NV12 帧，送入 MPP 编码器，并尝试取出一包 H.264 输出。
+ */
+int mpp_h264_rtsp_send_frame(mpp_h264_rtsp_t *streamer,
+                             const video_frame_t *frame)
+{
+    if (!streamer || !frame || !frame->data || frame->size == 0) {
+        return -1;
+    }
+
+    if (frame->pixelformat != V4L2_PIX_FMT_NV12) {
+        fprintf(stderr, "mpp_h264_rtsp: only NV12 input is supported\n");
+        streamer->encode_errors++;
+        return -1;
+    }
+
+    if (!rtsp_h264_server_has_playing_client(&streamer->rtsp_server)) {
+        return 0;
+    }
+
+    MppBuffer frame_buffer = NULL;
+    MppFrame mpp_frame = NULL;
+    MPP_RET ret;
+
+    if (mpp_h264_rtsp_take_idr_request(streamer)) {
+        if (streamer->packets_out > 0) {
+            reset_encoder_for_idr(streamer);
+        } else {
+            fprintf(stderr, "mpp_h264_rtsp: first encoded frame after PLAY should be IDR\n");
+        }
+    }
+
+    ret = mpp_buffer_get(streamer->frame_group, &frame_buffer, streamer->frame_size);
+    if (mpp_ret_ok(ret, "mpp_buffer_get") < 0) {
+        streamer->encode_errors++;
+        return -1;
+    }
+
+    void *dst = mpp_buffer_get_ptr(frame_buffer);
+    if (copy_nv12_to_mpp_buffer(streamer, dst, frame) < 0) {
+        mpp_buffer_put(frame_buffer);
+        streamer->encode_errors++;
+        return -1;
+    }
+
+    ret = mpp_frame_init(&mpp_frame);
+    if (mpp_ret_ok(ret, "mpp_frame_init") < 0) {
+        mpp_buffer_put(frame_buffer);
+        streamer->encode_errors++;
+        return -1;
+    }
+
+    mpp_frame_set_width(mpp_frame, streamer->width);
+    mpp_frame_set_height(mpp_frame, streamer->height);
+    mpp_frame_set_hor_stride(mpp_frame, streamer->hor_stride);
+    mpp_frame_set_ver_stride(mpp_frame, streamer->ver_stride);
+    mpp_frame_set_fmt(mpp_frame, MPP_FMT_YUV420SP);
+    mpp_frame_set_buffer(mpp_frame, frame_buffer);
+    mpp_frame_set_pts(mpp_frame,
+                      (RK_S64)frame->timestamp.tv_sec * 1000000LL +
+                          (RK_S64)frame->timestamp.tv_usec);
+
+    if (mpp_h264_rtsp_take_debug_frame(streamer)) {
+        fprintf(stderr,
+                "mpp_h264_rtsp: debug sending frame to encoder frames_in=%lu pts=%lld\n",
+                streamer->frames_in + 1,
+                (long long)((RK_S64)frame->timestamp.tv_sec * 1000000LL +
+                            (RK_S64)frame->timestamp.tv_usec));
+    }
+
+    ret = streamer->mpi->encode_put_frame(streamer->ctx, mpp_frame);
+    mpp_frame_deinit(&mpp_frame);
+    mpp_buffer_put(frame_buffer);
+
+    if (mpp_ret_ok(ret, "encode_put_frame") < 0) {
+        streamer->encode_errors++;
+        return -1;
+    }
+
+    streamer->frames_in++;
+    encode_one_packet(streamer);
+    return 0;
+}
+
+/*
+ * mpp_h264_rtsp_deinit
+ * 按依赖顺序释放 RTSP 服务、编码配置、buffer group 和 MPP 上下文。
+ */
+void mpp_h264_rtsp_deinit(mpp_h264_rtsp_t *streamer)
+{
+    if (!streamer) {
+        return;
+    }
+
+    rtsp_h264_server_deinit(&streamer->rtsp_server);
+
+    if (streamer->idr_mutex_initialized) {
+        pthread_mutex_destroy(&streamer->idr_mutex);
+        streamer->idr_mutex_initialized = 0;
+    }
+
+    deinit_encoder(streamer);
+}
+
+/*
+ * mpp_h264_rtsp_frames_in
+ * 返回累计送入编码器的帧数。
+ */
+unsigned long mpp_h264_rtsp_frames_in(const mpp_h264_rtsp_t *streamer)
+{
+    return streamer ? streamer->frames_in : 0;
+}
+
+/*
+ * mpp_h264_rtsp_packets_out
+ * 返回编码器输出 packet 的累计数量。
+ */
+unsigned long mpp_h264_rtsp_packets_out(const mpp_h264_rtsp_t *streamer)
+{
+    return streamer ? streamer->packets_out : 0;
+}
+
+/*
+ * mpp_h264_rtsp_encode_errors
+ * 返回编码或输入格式错误次数。
+ */
+unsigned long mpp_h264_rtsp_encode_errors(const mpp_h264_rtsp_t *streamer)
+{
+    return streamer ? streamer->encode_errors : 0;
+}
+
+/*
+ * mpp_h264_rtsp_rtp_packets_sent
+ * 透传底层 RTSP 服务的 RTP 发包统计。
+ */
+unsigned long mpp_h264_rtsp_rtp_packets_sent(const mpp_h264_rtsp_t *streamer)
+{
+    return streamer ? rtsp_h264_server_rtp_packets_sent(&streamer->rtsp_server) : 0;
+}

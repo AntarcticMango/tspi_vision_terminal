@@ -13,6 +13,10 @@
 #define UDP_STREAM_MAGIC 0x524b5531u /* "RKU1" */
 #define UDP_STREAM_VERSION 1u
 
+/*
+ * udp_stream_packet_header_t
+ * 每个 UDP 分片前的自定义包头，接收端用 frame_id/fragment_* 重组完整帧。
+ */
 typedef struct udp_stream_packet_header {
     uint32_t magic;
     uint16_t version;
@@ -29,6 +33,10 @@ typedef struct udp_stream_packet_header {
     uint32_t timestamp_usec;
 } __attribute__((packed)) udp_stream_packet_header_t;
 
+/*
+ * clamp_u16
+ * 将宽高等 int 参数压到 uint16_t 范围，避免写入包头时溢出。
+ */
 static uint16_t clamp_u16(int value)
 {
     if (value < 0) {
@@ -40,6 +48,10 @@ static uint16_t clamp_u16(int value)
     return (uint16_t)value;
 }
 
+/*
+ * parse_target_addr
+ * 解析目标 IP 和端口，支持 IPv4/IPv6，返回可直接用于 sendto 的地址族。
+ */
 static int parse_target_addr(const char *host,
                              int port,
                              struct sockaddr_storage *addr,
@@ -71,6 +83,12 @@ static int parse_target_addr(const char *host,
     return -1;
 }
 
+/*
+ * udp_streamer_init
+ * 初始化 UDP socket、目标地址和复用发包缓冲区。
+ *
+ * max_datagram_size 可按网络 MTU 调整，默认 1400 通常适合普通以太网。
+ */
 int udp_streamer_init(udp_streamer_t *streamer, const udp_streamer_config_t *cfg)
 {
     if (!streamer || !cfg) {
@@ -126,6 +144,10 @@ int udp_streamer_init(udp_streamer_t *streamer, const udp_streamer_config_t *cfg
     return 0;
 }
 
+/*
+ * udp_streamer_send_frame
+ * 将一帧原始数据按 payload_capacity 分片，每片带包头后通过 UDP 发出。
+ */
 int udp_streamer_send_frame(udp_streamer_t *streamer, const video_frame_t *frame)
 {
     if (!streamer || streamer->fd < 0 || !streamer->packet_buffer ||
@@ -206,6 +228,10 @@ int udp_streamer_send_frame(udp_streamer_t *streamer, const video_frame_t *frame
     return ret;
 }
 
+/*
+ * udp_streamer_deinit
+ * 关闭 UDP socket 并释放发包缓冲区；可安全处理未完全初始化的对象。
+ */
 void udp_streamer_deinit(udp_streamer_t *streamer)
 {
     if (!streamer) {
@@ -221,16 +247,28 @@ void udp_streamer_deinit(udp_streamer_t *streamer)
     streamer->packet_buffer = NULL;
 }
 
+/*
+ * udp_streamer_frames_sent
+ * 读取完整帧发送成功计数。
+ */
 unsigned long udp_streamer_frames_sent(const udp_streamer_t *streamer)
 {
     return streamer ? streamer->frames_sent : 0;
 }
 
+/*
+ * udp_streamer_packets_sent
+ * 读取 UDP 分片包发送成功计数。
+ */
 unsigned long udp_streamer_packets_sent(const udp_streamer_t *streamer)
 {
     return streamer ? streamer->packets_sent : 0;
 }
 
+/*
+ * udp_streamer_send_errors
+ * 读取 UDP 发送失败计数，便于主循环打印链路状态。
+ */
 unsigned long udp_streamer_send_errors(const udp_streamer_t *streamer)
 {
     return streamer ? streamer->send_errors : 0;

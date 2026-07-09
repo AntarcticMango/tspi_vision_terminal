@@ -1,0 +1,359 @@
+# RK3566 摄像头采集与推流 Demo
+
+本项目是一个面向 RK3566 平台的 V4L2 摄像头采集 Demo。当前主链路是从 V4L2 摄像头采集 NV12 原始帧，经线程安全队列交给主线程消费，并按需输出到 UDP 原始帧推流或 Rockchip MPP H.264 + RTSP 推流。
+
+默认构建只包含采集、队列、统计和 UDP 原始帧推流；MPP H.264 + RTSP 是可选功能，需要显式打开 `ENABLE_MPP_RTSP=1`，并依赖 Rockchip MPP 头文件和运行库。
+
+## 功能概览
+
+| 功能 | 状态 | 说明 |
+| --- | --- | --- |
+| V4L2 摄像头采集 | 已实现 | 使用 `V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE`，默认请求 NV12 |
+| mmap buffer 管理 | 已实现 | 申请、映射、DQBUF、QBUF、STREAMON、STREAMOFF |
+| 采集线程 | 已实现 | 后台线程持续取帧，避免阻塞主线程 |
+| 帧队列 | 已实现 | 固定容量环形队列，线程安全，满队列时丢弃最旧帧 |
+| 主线程统计 | 已实现 | 统计帧数、平均 FPS、队列长度、丢帧数和帧大小 |
+| UDP 原始帧推流 | 已实现 | 将原始帧按 UDP datagram 分片发送，带自定义分片包头 |
+| MPP H.264 编码 | 可选实现 | 将 NV12 输入送入 Rockchip MPP 编码为 H.264 |
+| RTSP 推流 | 可选实现 | 内置轻量 RTSP server，发送 H.264 over RTP |
+| 优雅退出 | 已实现 | 支持 `SIGINT` / `SIGTERM`，退出时释放采集、队列和推流资源 |
+
+## 目录结构
+
+```text
+.
+├── Makefile
+├── main.c
+├── camera_capture.c/.h
+├── frame_queue.c/.h
+├── udp_streamer.c/.h
+├── mpp_h264_rtsp.c/.h
+├── rtsp_h264_server.c/.h
+├── compile_commands.json
+└── FEATURES.md
+```
+
+核心模块：
+
+- `camera_capture.*`：V4L2 摄像头初始化、格式设置、buffer 映射、采集线程。
+- `frame_queue.*`：线程安全帧队列，连接采集线程和主线程。
+- `udp_streamer.*`：原始帧 UDP 分片发送。
+- `mpp_h264_rtsp.*`：Rockchip MPP H.264 编码与 RTSP server 对接。
+- `rtsp_h264_server.*`：轻量 RTSP/RTP server，负责 DESCRIBE/SETUP/PLAY 和 H.264 RTP 封包。
+- `main.c`：参数解析、模块初始化、主消费循环、统计和退出清理。
+
+## 数据流
+
+默认采集链路：
+
+```text
+V4L2 摄像头
+    |
+    v
+camera_capture 采集线程
+    |
+    v
+frame_queue 帧队列
+    |
+    v
+main 主线程消费
+    |
+    +--> 统计日志
+```
+
+启用 UDP 原始帧推流：
+
+```text
+main 主线程消费
+    |
+    +--> udp_streamer
+             |
+             v
+        UDP raw frame packets
+```
+
+启用 MPP H.264 + RTSP：
+
+```text
+main 主线程消费
+    |
+    +--> mpp_h264_rtsp
+             |
+             v
+        Rockchip MPP H.264 encoder
+             |
+             v
+        rtsp_h264_server
+             |
+             v
+        H.264 over RTP / RTSP
+```
+
+UDP 和 RTSP 可以同时启用。此时同一帧会先经过主线程消费，再分别送到 UDP 原始帧发送模块和 MPP H.264 编码模块。
+
+## 构建
+
+默认构建：
+
+```bash
+make
+```
+
+默认构建包含：
+
+```text
+main.o
+camera_capture.o
+frame_queue.o
+udp_streamer.o
+```
+
+启用 MPP H.264 + RTSP：
+
+```bash
+make ENABLE_MPP_RTSP=1
+```
+
+启用后额外编译：
+
+```text
+mpp_h264_rtsp.o
+rtsp_h264_server.o
+```
+
+如果 MPP 头文件或库不在默认搜索路径，通过 `MPP_CFLAGS` 和 `MPP_LDLIBS` 指定：
+
+```bash
+make ENABLE_MPP_RTSP=1 \
+  MPP_CFLAGS="-I/path/to/mpp/include" \
+  MPP_LDLIBS="-L/path/to/mpp/lib -lrockchip_mpp"
+```
+
+默认交叉编译器前缀在 `Makefile` 中定义：
+
+```make
+CROSS_COMPILE ?= /work/linux/buildroot/output/rockchip_rk3566/host/bin/aarch64-buildroot-linux-gnu-
+```
+
+清理：
+
+```bash
+make clean
+```
+
+## 运行
+
+基础格式：
+
+```text
+./rk_capture_demo [device] [width] [height] [fps] [options]
+```
+
+常用场景：
+
+| 场景 | 命令 |
+| --- | --- |
+| 查看帮助 | `./rk_capture_demo -h` |
+| 只采集并打印统计 | `./rk_capture_demo /dev/video0 1280 720 30` |
+| UDP 原始帧推流 | `./rk_capture_demo /dev/video0 1280 720 30 --udp 192.168.1.10 5000` |
+| RTSP H.264 推流 | `./rk_capture_demo /dev/video0 1280 720 30 --rtsp` |
+| 同时启用 UDP 和 RTSP | `./rk_capture_demo /dev/video0 1280 720 30 --udp 192.168.1.10 5000 --rtsp` |
+
+RTSP 参数可按需追加：
+
+```bash
+--rtsp-port 8554 --rtsp-path live --rtsp-bitrate 4000000
+```
+
+RTSP 播放地址默认是：
+
+```text
+rtsp://<board-ip>:8554/live
+```
+
+使用 `ffplay` 播放：
+
+```bash
+ffplay rtsp://<board-ip>:8554/live
+```
+
+使用 VLC 播放时打开网络串流，输入同样的 RTSP 地址。
+
+旧版 UDP 位置参数仍兼容：
+
+```bash
+./rk_capture_demo /dev/video0 1280 720 30 192.168.1.10 5000
+```
+
+## 命令行参数
+
+基础格式：
+
+```text
+./rk_capture_demo [device] [width] [height] [fps] [options]
+```
+
+基础参数：
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `device` | `/dev/video0` | V4L2 摄像头设备节点 |
+| `width` | `1280` | 请求采集宽度 |
+| `height` | `720` | 请求采集高度 |
+| `fps` | `30` | 请求采集帧率 |
+可选参数：
+
+| 参数 | 说明 |
+| --- | --- |
+| `--udp <ip> <port>` | 启用 UDP 原始帧推流 |
+| `--rtsp` | 启用 Rockchip MPP H.264 + RTSP 推流 |
+| `--rtsp-port <port>` | RTSP 监听端口，默认 `8554` |
+| `--rtsp-path <path>` | RTSP 路径，默认 `live` |
+| `--rtsp-bitrate <bps>` | H.264 目标码率，默认 `4000000` |
+
+兼容旧版 UDP 位置参数：
+
+```text
+./rk_capture_demo [device] [width] [height] [fps] <udp_ip> <udp_port>
+```
+
+未使用 `ENABLE_MPP_RTSP=1` 构建时，运行 `--rtsp` 会直接提示重新构建，不会影响默认采集和 UDP 功能。
+
+## V4L2 采集
+
+采集模块做了这些事情：
+
+- 打开 V4L2 设备，默认 `/dev/video0`。
+- 查询驱动能力，要求支持 `V4L2_CAP_VIDEO_CAPTURE_MPLANE` 和 `V4L2_CAP_STREAMING`。
+- 请求 NV12 格式，并读取驱动最终确认的实际宽高、FourCC、plane 数量和 stride 信息。
+- 申请 V4L2 mmap buffer 并映射到用户态。
+- 启动后台采集线程。
+- 每帧完成 `DQBUF -> copy -> QBUF -> push queue`。
+
+采集线程会把 V4L2 buffer 中的数据复制到独立的 `video_frame_t.data`，然后立即把 V4L2 buffer 归还给驱动。这样后续编码或推流不会读到已被驱动复用的 buffer。
+
+## 帧队列
+
+`frame_queue` 是固定容量环形队列，默认在 `main.c` 中创建容量为 `8`。
+
+队列策略：
+
+- 采集线程负责 `frame_queue_push()`。
+- 主线程负责 `frame_queue_pop_timeout()`。
+- 队列满时释放最旧帧，保留最新帧。
+- 这个策略偏向实时预览和推流，避免消费者慢时延迟持续累积。
+
+队列提供：
+
+- 当前队列长度统计。
+- 队列满导致的累计丢帧统计。
+- 停止队列并唤醒等待线程。
+- 统一的 `video_frame_free()` 释放函数。
+
+## UDP 原始帧推流
+
+UDP 模块发送的是原始采集帧，不是编码后的视频码流。
+
+默认单个 UDP datagram 最大大小是 `1400` 字节。每个 UDP 包包含一个自定义包头和一段帧数据，接收端需要按包头信息重组完整帧。
+
+UDP 包头字段：
+
+| 字段 | 说明 |
+| --- | --- |
+| `magic` | 固定标识 `RKU1` |
+| `version` | 协议版本 |
+| `header_size` | 包头大小 |
+| `frame_id` | 帧 ID |
+| `fragment_index` | 当前分片序号 |
+| `fragment_count` | 当前帧总分片数 |
+| `payload_size` | 当前包载荷大小 |
+| `frame_size` | 整帧大小 |
+| `width` | 帧宽 |
+| `height` | 帧高 |
+| `pixelformat` | FourCC 像素格式 |
+| `timestamp_sec` | 采集时间戳秒 |
+| `timestamp_usec` | 采集时间戳微秒 |
+
+UDP 运行统计：
+
+- 完整发送的帧数。
+- 已发送 UDP 包数。
+- 发送错误次数。
+
+## MPP H.264 + RTSP
+
+MPP RTSP 链路只在 `ENABLE_MPP_RTSP=1` 时编译。
+
+编码输入：
+
+- 输入格式：NV12。
+- 输入来源：`video_frame_t`。
+- 宽高：使用 V4L2 驱动最终确认的实际宽高。
+- stride：按 16 字节对齐后送入 MPP。
+- 如果采集帧是紧凑 NV12，模块会拷贝到带对齐 stride 的 MPP buffer。
+
+编码配置：
+
+- 编码器：Rockchip MPP。
+- 编码格式：H.264 / AVC。
+- 码控：CBR。
+- 默认码率：`4000000` bps。
+- GOP：默认约 `fps * 2`。
+- 默认 profile：High profile。
+
+RTSP server：
+
+- 内置轻量实现，监听 `0.0.0.0:<rtsp-port>`。
+- 默认地址：`rtsp://<board-ip>:8554/live`。
+- 默认最多支持 `8` 个 RTSP 播放器同时观看同一路流，可通过 `RTSP_H264_MAX_CLIENTS` 调整。
+- 支持 RTSP 方法：`OPTIONS`、`DESCRIBE`、`SETUP`、`PLAY`、`TEARDOWN`。
+- RTP payload type：`96`。
+- RTP clock rate：`90000`。
+- 支持 H.264 单 NALU RTP 包和 FU-A 分片。
+- 从 MPP extra info 中提取 SPS/PPS，并写入 SDP 的 `sprop-parameter-sets`。
+
+RTSP 运行统计：
+
+- 输入编码器的帧数。
+- MPP 输出的 H.264 packet 数。
+- RTP 发送 packet 数。
+- 编码错误次数。
+
+## 当前限制
+
+- UDP 输出是原始帧，带宽消耗很高，不适合跨网络远距离传输。
+- UDP 不保证可靠性，接收端必须处理丢包、乱序和帧不完整。
+- RTSP server 是轻量级实现，适合局域网调试、预览和功能验证。
+- 当前 RTSP server 不支持鉴权，不支持 RTP over RTSP TCP interleaved。
+- MPP H.264 + RTSP 需要 Rockchip MPP SDK；没有 `rk_mpi.h`、`librockchip_mpp` 时只能构建默认功能。
+- 项目当前没有集成音频、OSD、录像、码率自适应或丢包恢复机制。
+
+## 验证建议
+
+默认功能验证：
+
+```bash
+make
+./rk_capture_demo /dev/video0 1280 720 30
+```
+
+UDP 验证：
+
+```bash
+./rk_capture_demo /dev/video0 1280 720 30 --udp <receiver-ip> 5000
+```
+
+RTSP 验证：
+
+```bash
+make ENABLE_MPP_RTSP=1
+./rk_capture_demo /dev/video0 1280 720 30 --rtsp
+ffplay rtsp://<board-ip>:8554/live
+```
+
+如果 RTSP 构建失败，优先检查：
+
+- MPP 头文件路径是否包含 `rk_mpi.h`。
+- MPP 库路径是否包含 `librockchip_mpp.so` 或对应静态库。
+- 运行环境是否有 MPP 设备节点和权限。
+- 摄像头实际输出格式是否为 NV12。
