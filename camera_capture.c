@@ -13,6 +13,14 @@
 /*
  * xioctl
  * 对 ioctl 做一层 EINTR 重试封装，避免系统调用被信号打断时直接失败。
+ *
+ * 参数:
+ *   fd      已打开的设备文件描述符。
+ *   request ioctl 请求码，例如 VIDIOC_QUERYCAP。
+ *   arg     传给 ioctl 的参数结构指针。
+ *
+ * 返回值:
+ *   ioctl 的返回值；成功通常为 0，失败为 -1 并设置 errno。
  */
 static int xioctl(int fd, unsigned long request, void *arg)
 {
@@ -28,6 +36,13 @@ static int xioctl(int fd, unsigned long request, void *arg)
 /*
  * fourcc_to_string
  * 把 V4L2 FourCC 整数转换成可打印的 4 字符串，便于日志展示像素格式。
+ *
+ * 参数:
+ *   fmt V4L2 FourCC 像素格式整数。
+ *   out 输出缓冲区，长度至少为 5。
+ *
+ * 返回值:
+ *   无。
  */
 static void fourcc_to_string(uint32_t fmt, char out[5])
 {
@@ -41,6 +56,13 @@ static void fourcc_to_string(uint32_t fmt, char out[5])
 /*
  * camera_check_capability
  * 查询设备能力，确认当前设备支持多平面视频采集和 streaming I/O。
+ *
+ * 参数:
+ *   fd 已打开的 V4L2 摄像头设备文件描述符。
+ *
+ * 返回值:
+ *   0  表示设备能力满足项目要求。
+ *  -1  表示查询失败或设备不支持所需能力。
  */
 static int camera_check_capability(int fd)
 {
@@ -80,6 +102,16 @@ static int camera_check_capability(int fd)
  *
  * V4L2 驱动可能调整宽高、plane 数量或 bytesperline，因此后续流程必须以
  * VIDIOC_G_FMT 返回的实际值为准。
+ *
+ * 参数:
+ *   ctx    摄像头上下文，必须已经打开有效 fd。
+ *   width  请求的采集宽度。
+ *   height 请求的采集高度。
+ *   fps    请求的采集帧率。
+ *
+ * 返回值:
+ *   0  表示格式设置并读取成功。
+ *  -1  表示格式设置失败、读取失败或驱动返回非法 plane 数。
  */
 static int camera_set_format(camera_context_t *ctx, int width, int height, int fps)
 {
@@ -154,6 +186,14 @@ static int camera_set_format(camera_context_t *ctx, int width, int height, int f
  * camera_request_and_map_buffers
  * 向驱动申请 mmap 类型采集 buffer，查询每个 buffer/plane 的 offset，
  * 映射到用户态后立即 QBUF 入队，供 STREAMON 后驱动填充图像数据。
+ *
+ * 参数:
+ *   ctx          摄像头上下文，必须已经设置好格式和 plane 数量。
+ *   buffer_count 期望申请的 V4L2 mmap buffer 数量。
+ *
+ * 返回值:
+ *   0  表示申请、映射和初始 QBUF 成功。
+ *  -1  表示申请 buffer、查询 buffer、mmap 或 QBUF 失败。
  */
 static int camera_request_and_map_buffers(camera_context_t *ctx, int buffer_count)
 {
@@ -234,6 +274,14 @@ static int camera_request_and_map_buffers(camera_context_t *ctx, int buffer_coun
  * 使用 select 等待摄像头 fd 可读。
  *
  * 返回 1 表示有帧可取，0 表示超时或被信号短暂打断，-1 表示不可恢复错误。
+ *
+ * 参数:
+ *   ctx 摄像头上下文，必须包含有效 fd。
+ *
+ * 返回值:
+ *   1  表示摄像头 fd 可读，可以尝试 DQBUF。
+ *   0  表示等待超时或被 EINTR 打断。
+ *  -1  表示 select 失败。
  */
 static int camera_wait_frame(camera_context_t *ctx)
 {
@@ -268,6 +316,16 @@ static int camera_wait_frame(camera_context_t *ctx)
  *
  * 这样采集线程可以尽快 QBUF 归还驱动，而后续编码/推流仍能安全使用
  * out_frame->data，不会被驱动复用 buffer 时覆盖。
+ *
+ * 参数:
+ *   ctx       摄像头上下文，提供 mmap buffer 地址、长度和实际视频格式。
+ *   buf       刚通过 VIDIOC_DQBUF 取出的 V4L2 buffer。
+ *   planes    buf 对应的多平面信息，提供每个 plane 的 bytesused。
+ *   out_frame 输出参数，成功时保存复制后的帧数据和元信息。
+ *
+ * 返回值:
+ *   0  表示复制成功，out_frame->data 由调用者负责后续释放或转移所有权。
+ *  -1  表示内存分配失败。
  */
 static int copy_v4l2_frame(camera_context_t *ctx,
                            const struct v4l2_buffer *buf,
@@ -317,6 +375,12 @@ static int copy_v4l2_frame(camera_context_t *ctx,
  * camera_capture_thread
  * 摄像头后台采集线程：等待可读、DQBUF 取帧、复制数据、QBUF 归还驱动，
  * 最后把复制出来的 video_frame_t 推入 frame_queue。
+ *
+ * 参数:
+ *   arg pthread 入口参数，实际类型是 camera_context_t *。
+ *
+ * 返回值:
+ *   始终返回 NULL。
  */
 static void *camera_capture_thread(void *arg)
 {
@@ -386,6 +450,14 @@ static void *camera_capture_thread(void *arg)
  * 初始化摄像头上下文：打开设备、检查能力、设置格式、申请并 mmap buffer。
  *
  * 成功后资源保存在 ctx 中；失败时会自动调用 camera_deinit 清理已分配资源。
+ *
+ * 参数:
+ *   ctx 调用者提供的摄像头上下文，函数会初始化其中字段。
+ *   cfg 摄像头配置，包含设备名、宽高、帧率、buffer 数和输出队列。
+ *
+ * 返回值:
+ *   0  表示初始化成功。
+ *  -1  表示参数非法、打开设备失败或任一 V4L2 初始化步骤失败。
  */
 int camera_init(camera_context_t *ctx, const camera_config_t *cfg)
 {
@@ -431,6 +503,13 @@ int camera_init(camera_context_t *ctx, const camera_config_t *cfg)
 /*
  * camera_start
  * 对 V4L2 设备执行 STREAMON，并创建采集线程开始持续推帧。
+ *
+ * 参数:
+ *   ctx 已经通过 camera_init 初始化的摄像头上下文。
+ *
+ * 返回值:
+ *   0  表示 STREAMON 和线程创建成功。
+ *  -1  表示参数非法、已经在 streaming 状态、STREAMON 失败或线程创建失败。
  */
 int camera_start(camera_context_t *ctx)
 {
@@ -463,6 +542,13 @@ int camera_start(camera_context_t *ctx)
 /*
  * camera_stop
  * 通知采集线程退出，等待线程结束，并对设备执行 STREAMOFF。
+ *
+ * 参数:
+ *   ctx 摄像头上下文。
+ *
+ * 返回值:
+ *   0  表示停止流程执行完成。
+ *  -1  表示 ctx 为空。
  */
 int camera_stop(camera_context_t *ctx)
 {
@@ -491,6 +577,12 @@ int camera_stop(camera_context_t *ctx)
 /*
  * camera_deinit
  * 停止仍在运行的采集流程，解除所有 mmap 映射，释放驱动 buffer 并关闭 fd。
+ *
+ * 参数:
+ *   ctx 要释放的摄像头上下文。传入 NULL 时函数直接返回。
+ *
+ * 返回值:
+ *   无。
  */
 void camera_deinit(camera_context_t *ctx)
 {

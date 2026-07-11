@@ -1,19 +1,65 @@
 CROSS_COMPILE ?= /work/linux/buildroot/output/rockchip_rk3566/host/bin/aarch64-buildroot-linux-gnu-
-CC := $(CROSS_COMPILE)gcc
 
-# 让 gcc 自己告诉我们 sysroot 在哪
+CC  := $(CROSS_COMPILE)gcc
+GDB := $(CROSS_COMPILE)gdb
+
+# 让交叉编译器自动给出 sysroot
 SYSROOT ?= $(shell $(CC) -print-sysroot)
 
-TARGET = rk_capture_demo
+TARGET := rk_capture_demo
 
-OBJS = main.o \
-       camera_capture.o \
-       frame_queue.o \
-       udp_streamer.o
+OBJS := main.o \
+        camera_capture.o \
+        frame_queue.o \
+        udp_streamer.o
 
-CFLAGS += -Wall -Wextra -O2 -pthread
-CFLAGS += --sysroot=$(SYSROOT)
+# ==============================
+# 编译模式
+#
+# 调试版本：
+# make DEBUG=1
+#
+# 调试 MPP + RTSP：
+# make DEBUG=1 ENABLE_MPP_RTSP=1
+#
+# 发布版本：
+# make
+# make ENABLE_MPP_RTSP=1
+# ==============================
 
+DEBUG ?= 0
+
+# 预处理参数：宏定义、头文件目录
+CPPFLAGS += --sysroot=$(SYSROOT)
+
+# 所有模式共用的编译参数
+CFLAGS += -Wall
+CFLAGS += -Wextra
+CFLAGS += -pthread
+
+# 自动生成头文件依赖文件 .d
+CFLAGS += -MMD -MP
+
+ifeq ($(DEBUG),1)
+
+# 调试版本
+CPPFLAGS += -DDEBUG
+
+# -g3：生成完整调试信息
+# -O0：关闭优化，方便逐行调试
+# -fno-omit-frame-pointer：保留栈帧，方便查看调用栈
+CFLAGS += -g3
+CFLAGS += -O0
+CFLAGS += -fno-omit-frame-pointer
+
+else
+
+# 发布版本
+CFLAGS += -O2
+
+endif
+
+# 链接参数
 LDFLAGS += --sysroot=$(SYSROOT)
 LDFLAGS += -L$(SYSROOT)/usr/lib
 LDFLAGS += -Wl,-rpath-link,$(SYSROOT)/usr/lib
@@ -21,34 +67,62 @@ LDFLAGS += -Wl,-rpath-link,$(SYSROOT)/usr/lib
 LDLIBS += -pthread
 
 # ==============================
-# Enable MPP + RTSP:
+# Enable MPP + RTSP
+#
 # make ENABLE_MPP_RTSP=1
 # ==============================
+
 ifeq ($(ENABLE_MPP_RTSP),1)
-CFLAGS += -DENABLE_MPP_RTSP
-CFLAGS += -I$(SYSROOT)/usr/include/rockchip
+
+CPPFLAGS += -DENABLE_MPP_RTSP
+CPPFLAGS += -I$(SYSROOT)/usr/include/rockchip
 
 OBJS += mpp_h264_rtsp.o \
         rtsp_h264_server.o
 
 LDLIBS += -lrockchip_mpp
+
 endif
 
-$(TARGET): $(OBJS)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+# 所有目标文件对应的依赖文件
+DEPS := $(OBJS:.o=.d)
 
+# 链接最终程序
+$(TARGET): $(OBJS)
+	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+
+# 编译每个 C 文件
 %.o: %.c
-	$(CC) $(CFLAGS) -c -o $@ $<
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
+
+# 生成纯调试版本
+debug:
+	$(MAKE) clean
+	$(MAKE) DEBUG=1 ENABLE_MPP_RTSP=$(ENABLE_MPP_RTSP)
+
+# 生成发布版本
+release:
+	$(MAKE) clean
+	$(MAKE) DEBUG=0 ENABLE_MPP_RTSP=$(ENABLE_MPP_RTSP)
 
 clean:
-	rm -f $(TARGET) $(OBJS)
+	rm -f $(TARGET)
+	rm -f *.o
+	rm -f *.d
 
 print:
-	@echo "CC      = $(CC)"
-	@echo "SYSROOT = $(SYSROOT)"
-	@echo "CFLAGS  = $(CFLAGS)"
-	@echo "LDFLAGS = $(LDFLAGS)"
-	@echo "LDLIBS  = $(LDLIBS)"
-	@echo "OBJS    = $(OBJS)"
+	@echo "CC              = $(CC)"
+	@echo "GDB             = $(GDB)"
+	@echo "SYSROOT         = $(SYSROOT)"
+	@echo "DEBUG           = $(DEBUG)"
+	@echo "ENABLE_MPP_RTSP = $(ENABLE_MPP_RTSP)"
+	@echo "CPPFLAGS        = $(CPPFLAGS)"
+	@echo "CFLAGS          = $(CFLAGS)"
+	@echo "LDFLAGS         = $(LDFLAGS)"
+	@echo "LDLIBS          = $(LDLIBS)"
+	@echo "OBJS            = $(OBJS)"
 
-.PHONY: clean print
+# 自动加载头文件依赖
+-include $(DEPS)
+
+.PHONY: clean print debug release

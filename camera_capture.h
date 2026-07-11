@@ -17,6 +17,7 @@
  * RK3566 常见摄像头格式 NV12 可能以多平面方式上报，因此这里按
  * VIDEO_MAX_PLANES 预留每个 plane 的 mmap 地址和大小。
  */
+ //地址加长度的结构
 typedef struct camera_mmap_buffer {
     /* 每个 V4L2 plane 的 mmap 起始地址，由 VIDIOC_QUERYBUF + mmap 得到。 */
     void *start[VIDEO_MAX_PLANES];

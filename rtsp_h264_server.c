@@ -31,6 +31,16 @@ struct rtsp_h264_packet {
     struct rtsp_h264_packet *next;
 };
 
+/*
+ * free_h264_packet
+ * 释放一个已深拷贝入队的 H.264 packet 节点。
+ *
+ * 参数:
+ *   packet 要释放的 packet。传入 NULL 时函数直接返回。
+ *
+ * 返回值:
+ *   无。
+ */
 static void free_h264_packet(rtsp_h264_packet_t *packet)
 {
     if (!packet) {
@@ -41,6 +51,16 @@ static void free_h264_packet(rtsp_h264_packet_t *packet)
     free(packet);
 }
 
+/*
+ * pop_h264_packet_locked
+ * 从 H.264 packet 队列头部弹出一个节点。
+ *
+ * 参数:
+ *   server RTSP 服务上下文。调用者必须已经持有 server->mutex。
+ *
+ * 返回值:
+ *   成功时返回弹出的 packet；队列为空时返回 NULL。
+ */
 static rtsp_h264_packet_t *pop_h264_packet_locked(rtsp_h264_server_t *server)
 {
     rtsp_h264_packet_t *packet = server->packet_head;
@@ -58,6 +78,16 @@ static rtsp_h264_packet_t *pop_h264_packet_locked(rtsp_h264_server_t *server)
     return packet;
 }
 
+/*
+ * clear_h264_packet_queue_locked
+ * 清空 H.264 packet 队列并释放所有尚未发送的 packet。
+ *
+ * 参数:
+ *   server RTSP 服务上下文。调用者必须已经持有 server->mutex。
+ *
+ * 返回值:
+ *   无。
+ */
 static void clear_h264_packet_queue_locked(rtsp_h264_server_t *server)
 {
     rtsp_h264_packet_t *packet = server->packet_head;
@@ -78,6 +108,12 @@ static void *rtp_sender_thread(void *arg);
 /*
  * set_reuseaddr
  * 允许 RTSP 监听端口在进程重启后快速复用。
+ *
+ * 参数:
+ *   fd 已创建的 socket fd。
+ *
+ * 返回值:
+ *   setsockopt 的返回值；0 表示成功，-1 表示失败。
  */
 static int set_reuseaddr(int fd)
 {
@@ -88,6 +124,13 @@ static int set_reuseaddr(int fd)
 /*
  * make_tcp_server_socket
  * 创建 RTSP TCP 监听 socket，绑定 0.0.0.0 并允许多个客户端排队连接。
+ *
+ * 参数:
+ *   port RTSP TCP 监听端口。
+ *
+ * 返回值:
+ *   成功时返回监听 socket fd。
+ *  -1  表示 socket 创建、bind 或 listen 失败。
  */
 static int make_tcp_server_socket(int port)
 {
@@ -123,6 +166,13 @@ static int make_tcp_server_socket(int port)
 /*
  * make_udp_socket
  * 创建 RTP/RTCP UDP socket，由系统分配本地端口并返回给 SETUP 响应。
+ *
+ * 参数:
+ *   out_port 输出参数，成功时保存系统分配的本地 UDP 端口；可为 NULL。
+ *
+ * 返回值:
+ *   成功时返回 UDP socket fd。
+ *  -1  表示 socket 创建、bind 或 getsockname 失败。
  */
 static int make_udp_socket(uint16_t *out_port)
 {
@@ -161,6 +211,15 @@ static int make_udp_socket(uint16_t *out_port)
 /*
  * base64_encode
  * 将 SPS/PPS 编成 SDP fmtp 字段需要的 base64 字符串。
+ *
+ * 参数:
+ *   src      输入二进制数据。
+ *   src_len  输入数据字节数。
+ *   dst      输出字符串缓冲区。
+ *   dst_size 输出缓冲区大小。
+ *
+ * 返回值:
+ *   写入 dst 的 base64 字符数量，不包含结尾 '\0'。
  */
 static size_t base64_encode(const uint8_t *src, size_t src_len, char *dst, size_t dst_size)
 {
@@ -194,6 +253,18 @@ static size_t base64_encode(const uint8_t *src, size_t src_len, char *dst, size_
     return out;
 }
 
+/*
+ * sockaddr_to_ip_string
+ * 将 socket 地址中的 IPv4 地址转换为字符串。
+ *
+ * 参数:
+ *   addr    输入 socket 地址。
+ *   ip      输出字符串缓冲区。
+ *   ip_size 输出缓冲区大小。
+ *
+ * 返回值:
+ *   无。转换失败时输出默认值 "0.0.0.0"。
+ */
 static void sockaddr_to_ip_string(const struct sockaddr *addr, char *ip, size_t ip_size)
 {
     if (!ip || ip_size == 0) {
@@ -214,6 +285,18 @@ static void sockaddr_to_ip_string(const struct sockaddr *addr, char *ip, size_t 
     }
 }
 
+/*
+ * get_rtsp_local_ip
+ * 获取当前 RTSP TCP 连接在本机侧使用的 IPv4 地址。
+ *
+ * 参数:
+ *   fd      已连接的 RTSP TCP socket。
+ *   ip      输出字符串缓冲区。
+ *   ip_size 输出缓冲区大小。
+ *
+ * 返回值:
+ *   无。获取失败时输出默认值 "0.0.0.0"。
+ */
 static void get_rtsp_local_ip(int fd, char *ip, size_t ip_size)
 {
     struct sockaddr_storage addr;
@@ -234,6 +317,14 @@ static void get_rtsp_local_ip(int fd, char *ip, size_t ip_size)
 /*
  * find_start_code
  * 在 Annex-B H.264 数据中查找 00 00 01 或 00 00 00 01 起始码。
+ *
+ * 参数:
+ *   data            搜索起始位置。
+ *   end             搜索结束位置，指向数据末尾后一字节。
+ *   start_code_size 输出参数，保存找到的起始码长度。
+ *
+ * 返回值:
+ *   找到时返回起始码地址；未找到时返回 NULL。
  */
 static const uint8_t *find_start_code(const uint8_t *data, const uint8_t *end, int *start_code_size)
 {
@@ -258,6 +349,14 @@ static const uint8_t *find_start_code(const uint8_t *data, const uint8_t *end, i
 /*
  * build_sdp_params
  * 从编码器 extra_data 中提取 SPS/PPS，生成 profile-level-id 和 sprop-parameter-sets。
+ *
+ * 参数:
+ *   server          RTSP 服务上下文，函数会写入 SDP 相关字段。
+ *   extra_data      H.264 extra data，通常包含 Annex-B SPS/PPS。
+ *   extra_data_size extra_data 字节数。
+ *
+ * 返回值:
+ *   无。
  */
 static void build_sdp_params(rtsp_h264_server_t *server,
                              const uint8_t *extra_data,
@@ -334,6 +433,13 @@ static void build_sdp_params(rtsp_h264_server_t *server,
 /*
  * find_header_value
  * 在 RTSP 请求中按 header 名查找冒号后的值起始位置。
+ *
+ * 参数:
+ *   request     RTSP 请求字符串。
+ *   header_name 要查找的 header 名，不包含冒号。
+ *
+ * 返回值:
+ *   找到时返回 header value 起始位置；未找到时返回 NULL。
  */
 static const char *find_header_value(const char *request, const char *header_name)
 {
@@ -357,6 +463,12 @@ static const char *find_header_value(const char *request, const char *header_nam
 /*
  * parse_cseq
  * 解析 RTSP CSeq；缺失时返回 1，保证响应仍带序号。
+ *
+ * 参数:
+ *   request RTSP 请求字符串。
+ *
+ * 返回值:
+ *   解析出的 CSeq；缺失或无法解析时返回 1。
  */
 static int parse_cseq(const char *request)
 {
@@ -367,6 +479,15 @@ static int parse_cseq(const char *request)
 /*
  * parse_client_ports
  * 从 SETUP 的 Transport 头解析播放器提供的 RTP/RTCP 端口。
+ *
+ * 参数:
+ *   request   RTSP SETUP 请求字符串。
+ *   rtp_port  输出参数，保存客户端 RTP 端口。
+ *   rtcp_port 输出参数，保存客户端 RTCP 端口。
+ *
+ * 返回值:
+ *   0  表示解析成功。
+ *  -1  表示缺少 client_port 或格式不符合预期。
  */
 static int parse_client_ports(const char *request, int *rtp_port, int *rtcp_port)
 {
@@ -386,6 +507,15 @@ static int parse_client_ports(const char *request, int *rtp_port, int *rtcp_port
 /*
  * send_all
  * 循环 send，尽量把 RTSP 响应完整写入 TCP socket。
+ *
+ * 参数:
+ *   fd   已连接的 RTSP TCP socket。
+ *   data 要发送的数据地址。
+ *   size 要发送的数据字节数。
+ *
+ * 返回值:
+ *   成功时返回实际发送的字节数。
+ *  -1  表示 send 失败。
  */
 static ssize_t send_all(int fd, const char *data, size_t size)
 {
@@ -411,6 +541,14 @@ static ssize_t send_all(int fd, const char *data, size_t size)
 /*
  * send_simple_response
  * 发送不带 body 的通用 RTSP 200 OK 响应，可追加 Transport/Public/Session 等头。
+ *
+ * 参数:
+ *   fd            已连接的 RTSP TCP socket。
+ *   cseq          请求中的 CSeq。
+ *   extra_headers 额外响应头字符串，可为 NULL。
+ *
+ * 返回值:
+ *   无。
  */
 static void send_simple_response(int fd, int cseq, const char *extra_headers)
 {
@@ -429,6 +567,14 @@ static void send_simple_response(int fd, int cseq, const char *extra_headers)
 /*
  * send_describe_response
  * 响应 DESCRIBE，请求端通过 SDP 获得 H.264 payload type 和参数集信息。
+ *
+ * 参数:
+ *   server RTSP 服务上下文，提供端口、路径和 SDP H.264 参数。
+ *   fd     已连接的 RTSP TCP socket。
+ *   cseq   请求中的 CSeq。
+ *
+ * 返回值:
+ *   无。
  */
 static void send_describe_response(rtsp_h264_server_t *server, int fd, int cseq)
 {
@@ -495,6 +641,13 @@ static void send_describe_response(rtsp_h264_server_t *server, int fd, int cseq)
 /*
  * disconnect_client
  * 断开一个客户端，并清空它的 PLAY/目标 RTP 地址状态。
+ *
+ * 参数:
+ *   server RTSP 服务上下文。
+ *   client 要断开的客户端槽位。
+ *
+ * 返回值:
+ *   无。
  */
 static void disconnect_client(rtsp_h264_server_t *server, rtsp_h264_client_t *client)
 {
@@ -517,6 +670,16 @@ static void disconnect_client(rtsp_h264_server_t *server, rtsp_h264_client_t *cl
 /*
  * handle_setup
  * 处理 SETUP：记录这个客户端的 RTP 端口，并返回服务端 RTP/RTCP 端口。
+ *
+ * 参数:
+ *   server  RTSP 服务上下文。
+ *   client  当前客户端槽位。
+ *   request RTSP SETUP 请求字符串。
+ *   fd      当前客户端 RTSP TCP socket。
+ *   cseq    请求中的 CSeq。
+ *
+ * 返回值:
+ *   无。
  */
 static void handle_setup(rtsp_h264_server_t *server,
                          rtsp_h264_client_t *client,
@@ -591,6 +754,14 @@ static void handle_setup(rtsp_h264_server_t *server,
 /*
  * handle_rtsp_request
  * 分发 OPTIONS/DESCRIBE/SETUP/PLAY/TEARDOWN，维护播放状态。
+ *
+ * 参数:
+ *   server  RTSP 服务上下文。
+ *   client  当前客户端槽位。
+ *   request 收到的一条 RTSP 请求字符串。
+ *
+ * 返回值:
+ *   无。
  */
 static void handle_rtsp_request(rtsp_h264_server_t *server,
                                 rtsp_h264_client_t *client,
@@ -646,6 +817,14 @@ static void handle_rtsp_request(rtsp_h264_server_t *server,
 /*
  * client_is_active
  * 线程安全读取客户端槽位是否仍然有效。
+ *
+ * 参数:
+ *   server RTSP 服务上下文。
+ *   client 要检查的客户端槽位。
+ *
+ * 返回值:
+ *   1 表示客户端槽位仍处于 active 状态。
+ *   0 表示客户端已经断开或被释放。
  */
 static int client_is_active(rtsp_h264_server_t *server, rtsp_h264_client_t *client)
 {
@@ -666,6 +845,12 @@ typedef struct rtsp_client_thread_arg {
 /*
  * rtsp_client_thread
  * 单个播放器的 RTSP 控制线程，负责接收请求并更新该客户端状态。
+ *
+ * 参数:
+ *   arg 线程入口参数，实际类型为 rtsp_client_thread_arg_t *。
+ *
+ * 返回值:
+ *   始终返回 NULL。
  */
 static void *rtsp_client_thread(void *arg)
 {
@@ -702,6 +887,12 @@ static void *rtsp_client_thread(void *arg)
 /*
  * reap_inactive_clients
  * 回收已经退出但还未 join 的客户端线程，让槽位可以复用。
+ *
+ * 参数:
+ *   server RTSP 服务上下文。
+ *
+ * 返回值:
+ *   无。
  */
 static void reap_inactive_clients(rtsp_h264_server_t *server)
 {
@@ -726,6 +917,14 @@ static void reap_inactive_clients(rtsp_h264_server_t *server)
 /*
  * reserve_client
  * 从固定客户端表中找一个空槽，初始化后交给 accept 线程启动控制线程。
+ *
+ * 参数:
+ *   server RTSP 服务上下文。
+ *   fd     新 accept 到的 RTSP TCP socket。
+ *
+ * 返回值:
+ *   成功时返回可用客户端槽位。
+ *   没有空槽时返回 NULL。
  */
 static rtsp_h264_client_t *reserve_client(rtsp_h264_server_t *server, int fd)
 {
@@ -755,6 +954,13 @@ static rtsp_h264_client_t *reserve_client(rtsp_h264_server_t *server, int fd)
 /*
  * release_reserved_client
  * 客户端线程创建失败时释放刚占用的槽位。
+ *
+ * 参数:
+ *   server RTSP 服务上下文。
+ *   client 之前 reserve_client 取得但还未成功运行的客户端槽位。
+ *
+ * 返回值:
+ *   无。
  */
 static void release_reserved_client(rtsp_h264_server_t *server, rtsp_h264_client_t *client)
 {
@@ -770,6 +976,12 @@ static void release_reserved_client(rtsp_h264_server_t *server, rtsp_h264_client
 /*
  * rtsp_thread
  * RTSP accept 线程：接收新 TCP 连接，并为每个客户端创建控制线程。
+ *
+ * 参数:
+ *   arg 线程入口参数，实际类型为 rtsp_h264_server_t *。
+ *
+ * 返回值:
+ *   始终返回 NULL。
  */
 static void *rtsp_thread(void *arg)
 {
@@ -838,6 +1050,14 @@ static void *rtsp_thread(void *arg)
 /*
  * rtsp_h264_server_init
  * 初始化 RTSP 服务端、RTP/RTCP socket，并启动控制线程。
+ *
+ * 参数:
+ *   server RTSP 服务上下文，函数会初始化其中字段并启动内部线程。
+ *   cfg    RTSP 服务配置，包括端口、路径、fps、SPS/PPS 和 IDR 回调。
+ *
+ * 返回值:
+ *   0  表示初始化成功。
+ *  -1  表示参数非法、锁/条件变量初始化失败、socket 创建失败或线程创建失败。
  */
 int rtsp_h264_server_init(rtsp_h264_server_t *server,
                           const rtsp_h264_server_config_t *cfg)
@@ -925,6 +1145,12 @@ int rtsp_h264_server_init(rtsp_h264_server_t *server,
 /*
  * rtsp_h264_server_deinit
  * 停止控制线程，关闭客户端、监听和 RTP/RTCP socket。
+ *
+ * 参数:
+ *   server 要释放的 RTSP 服务上下文。传入 NULL 时函数直接返回。
+ *
+ * 返回值:
+ *   无。
  */
 void rtsp_h264_server_deinit(rtsp_h264_server_t *server)
 {
@@ -1010,6 +1236,13 @@ void rtsp_h264_server_deinit(rtsp_h264_server_t *server)
 /*
  * has_playing_client_locked
  * 在持有 server->mutex 时检查是否至少有一个客户端处于 PLAY 状态。
+ *
+ * 参数:
+ *   server RTSP 服务上下文。调用者必须已经持有 server->mutex。
+ *
+ * 返回值:
+ *   1 表示至少有一个客户端 active、playing 且 RTP 地址有效。
+ *   0 表示没有可发送的 PLAY 客户端。
  */
 static int has_playing_client_locked(rtsp_h264_server_t *server)
 {
@@ -1038,12 +1271,34 @@ typedef struct h264_frame_send_stats {
     unsigned long thread_id;
 } h264_frame_send_stats_t;
 
+/*
+ * rtp_timestamp_step
+ * 根据视频帧率计算每帧 RTP timestamp 的递增值。
+ *
+ * 参数:
+ *   server RTSP 服务上下文。
+ *
+ * 返回值:
+ *   RTP timestamp 步进值，H.264 RTP 时钟固定按 90000Hz 计算。
+ */
 static uint32_t rtp_timestamp_step(const rtsp_h264_server_t *server)
 {
     int fps = server->fps > 0 ? server->fps : 30;
     return (uint32_t)(90000 / fps);
 }
 
+/*
+ * record_frame_seq
+ * 记录一帧中某个客户端的 RTP sequence 起止范围，供调试日志使用。
+ *
+ * 参数:
+ *   stats  当前 H.264 帧发送统计，可为 NULL。
+ *   client 当前发送目标客户端。
+ *   seq    本次发送使用的 RTP sequence。
+ *
+ * 返回值:
+ *   无。
+ */
 static void record_frame_seq(h264_frame_send_stats_t *stats,
                              const rtsp_h264_client_t *client,
                              uint16_t seq)
@@ -1068,6 +1323,19 @@ static void record_frame_seq(h264_frame_send_stats_t *stats,
 /*
  * send_rtp_packet_to_client
  * 组装 RTP 头并发送给一个客户端；marker 表示一帧的最后一个包。
+ *
+ * 参数:
+ *   server       RTSP 服务上下文。
+ *   client       目标客户端，必须已经设置 RTP 目标地址。
+ *   payload      RTP payload 数据。
+ *   payload_size RTP payload 字节数，不能超过 RTP_MAX_PAYLOAD_SIZE。
+ *   timestamp    当前视频帧的 RTP timestamp。
+ *   marker       是否设置 RTP marker bit。
+ *   stats        当前帧发送统计，可为 NULL。
+ *
+ * 返回值:
+ *   0  表示发送成功，并递增客户端 sequence。
+ *  -1  表示 payload 过大、sendto 失败或短发送。
  */
 static int send_rtp_packet_to_client(rtsp_h264_server_t *server,
                                      rtsp_h264_client_t *client,
@@ -1135,6 +1403,18 @@ static int send_rtp_packet_to_client(rtsp_h264_server_t *server,
 /*
  * send_rtp_packet_locked
  * 在持有 server->mutex 时把同一个 RTP payload 分发给所有正在 PLAY 的客户端。
+ *
+ * 参数:
+ *   server       RTSP 服务上下文。调用者必须已经持有 server->mutex。
+ *   payload      RTP payload 数据。
+ *   payload_size RTP payload 字节数。
+ *   timestamp    当前视频帧的 RTP timestamp。
+ *   marker       是否设置 RTP marker bit。
+ *   stats        当前帧发送统计，可为 NULL。
+ *
+ * 返回值:
+ *   0  表示至少成功发送给一个客户端。
+ *  -1  表示没有可发送客户端或全部发送失败。
  */
 static int send_rtp_packet_locked(rtsp_h264_server_t *server,
                                   const uint8_t *payload,
@@ -1184,6 +1464,22 @@ static int send_rtp_packet_locked(rtsp_h264_server_t *server,
     return sent_any ? 0 : -1;
 }
 
+/*
+ * send_rtp_packet_from_sender
+ * RTP sender 线程中使用的发包入口，内部负责加锁并检查播放客户端。
+ *
+ * 参数:
+ *   server       RTSP 服务上下文。
+ *   payload      RTP payload 数据。
+ *   payload_size RTP payload 字节数。
+ *   timestamp    当前视频帧的 RTP timestamp。
+ *   marker       是否设置 RTP marker bit。
+ *   stats        当前帧发送统计，可为 NULL。
+ *
+ * 返回值:
+ *   0  表示至少发送给一个客户端。
+ *  -1  表示当前不能发送或发送失败。
+ */
 static int send_rtp_packet_from_sender(rtsp_h264_server_t *server,
                                        const uint8_t *payload,
                                        size_t payload_size,
@@ -1205,6 +1501,18 @@ static int send_rtp_packet_from_sender(rtsp_h264_server_t *server,
 /*
  * send_h264_nal_from_sender
  * 发送单个 H.264 NAL；小包直接发，大 NAL 使用 FU-A 分片。
+ *
+ * 参数:
+ *   server    RTSP 服务上下文。
+ *   nal       H.264 NAL 数据，不包含 Annex-B 起始码。
+ *   nal_size  NAL 数据字节数。
+ *   timestamp 当前视频帧的 RTP timestamp。
+ *   marker    是否把这个 NAL 的最后一个 RTP 包标记为一帧结束。
+ *   stats     当前帧发送统计，可为 NULL。
+ *
+ * 返回值:
+ *   0  表示 NAL 发送成功。
+ *  -1  表示参数非法或任一 RTP 包发送失败。
  */
 static int send_h264_nal_from_sender(rtsp_h264_server_t *server,
                                      const uint8_t *nal,
@@ -1281,6 +1589,18 @@ static int send_h264_nal_from_sender(rtsp_h264_server_t *server,
     return 0;
 }
 
+/*
+ * has_more_h264_nals
+ * 判断当前位置之后是否还有有效 H.264 NAL。
+ *
+ * 参数:
+ *   p   搜索起始位置。
+ *   end 搜索结束位置，指向数据末尾后一字节。
+ *
+ * 返回值:
+ *   1 表示后续还有至少一个有效 NAL。
+ *   0 表示没有更多 NAL。
+ */
 static int has_more_h264_nals(const uint8_t *p, const uint8_t *end)
 {
     while (p < end) {
@@ -1312,6 +1632,15 @@ static int has_more_h264_nals(const uint8_t *p, const uint8_t *end)
 /*
  * send_h264_packet_from_sender
  * 将一段 Annex-B H.264 数据拆成 NAL，并按 RTP/H.264 负载格式发送。
+ *
+ * 参数:
+ *   server RTSP 服务上下文。
+ *   data   H.264 数据，可以是 Annex-B 数据，也可以是不带起始码的单个 NAL。
+ *   size   H.264 数据字节数。
+ *
+ * 返回值:
+ *   0  表示处理完成；没有播放客户端时也返回 0。
+ *  -1  表示参数非法。
  */
 static int send_h264_packet_from_sender(rtsp_h264_server_t *server,
                                         const uint8_t *data,
@@ -1411,6 +1740,16 @@ static int send_h264_packet_from_sender(rtsp_h264_server_t *server,
     return 0;
 }
 
+/*
+ * rtp_sender_thread
+ * RTP 发送线程：等待 H.264 packet 队列，出队后拆 NAL 并发送 RTP。
+ *
+ * 参数:
+ *   arg 线程入口参数，实际类型为 rtsp_h264_server_t *。
+ *
+ * 返回值:
+ *   始终返回 NULL。
+ */
 static void *rtp_sender_thread(void *arg)
 {
     rtsp_h264_server_t *server = (rtsp_h264_server_t *)arg;
@@ -1447,6 +1786,15 @@ static void *rtp_sender_thread(void *arg)
 /*
  * rtsp_h264_server_send_h264
  * 深拷贝 H.264 packet 入队；RTP sender 线程独占拆包、发包和时间戳。
+ *
+ * 参数:
+ *   server RTSP 服务上下文。
+ *   data   H.264 packet 数据地址。函数会深拷贝，不接管调用者内存。
+ *   size   H.264 packet 数据大小。
+ *
+ * 返回值:
+ *   0  表示入队成功，或当前没有播放客户端因此无需入队。
+ *  -1  表示参数非法或内存分配失败。
  */
 int rtsp_h264_server_send_h264(rtsp_h264_server_t *server,
                                const uint8_t *data,
@@ -1514,6 +1862,17 @@ int rtsp_h264_server_send_h264(rtsp_h264_server_t *server,
     return 0;
 }
 
+/*
+ * rtsp_h264_server_has_playing_client
+ * 线程安全检查当前是否至少有一个客户端处于 PLAY 状态。
+ *
+ * 参数:
+ *   server RTSP 服务上下文。
+ *
+ * 返回值:
+ *   1 表示至少有一个可发送的 PLAY 客户端。
+ *   0 表示没有播放客户端或 server 为空。
+ */
 int rtsp_h264_server_has_playing_client(rtsp_h264_server_t *server)
 {
     int playing = 0;
@@ -1532,6 +1891,12 @@ int rtsp_h264_server_has_playing_client(rtsp_h264_server_t *server)
 /*
  * rtsp_h264_server_rtp_packets_sent
  * 返回 RTP 包发送统计。
+ *
+ * 参数:
+ *   server RTSP 服务上下文。
+ *
+ * 返回值:
+ *   累计成功发送的 RTP 包数；server 为 NULL 时返回 0。
  */
 unsigned long rtsp_h264_server_rtp_packets_sent(const rtsp_h264_server_t *server)
 {
@@ -1541,6 +1906,12 @@ unsigned long rtsp_h264_server_rtp_packets_sent(const rtsp_h264_server_t *server
 /*
  * rtsp_h264_server_h264_frames_sent
  * 返回已送入 RTP 层的 H.264 帧统计。
+ *
+ * 参数:
+ *   server RTSP 服务上下文。
+ *
+ * 返回值:
+ *   累计成功送入 RTP 层的 H.264 帧数；server 为 NULL 时返回 0。
  */
 unsigned long rtsp_h264_server_h264_frames_sent(const rtsp_h264_server_t *server)
 {

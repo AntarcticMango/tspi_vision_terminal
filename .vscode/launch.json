@@ -1,0 +1,43 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "RK3566 Remote GDB",
+            "type": "cppdbg",
+            "request": "launch",
+
+            "program": "${workspaceFolder}/rk_capture_demo",
+            "cwd": "${workspaceFolder}",
+
+            "MIMode": "gdb",
+            "miDebuggerPath": "/usr/bin/gdb-multiarch",
+            "miDebuggerServerAddress": "192.168.123.199:1234",
+
+            "stopAtEntry": false,
+            "externalConsole": false,
+
+            "setupCommands": [
+                {
+                    "description": "设置 ARM64 架构",
+                    "text": "set architecture aarch64",
+                    "ignoreFailures": false
+                },
+                {
+                    "description": "设置 RK3566 sysroot",
+                    "text": "set sysroot /home/ding/tspi/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot",
+                    "ignoreFailures": false
+                },
+                {
+                    "description": "映射 Docker 源码目录",
+                    "text": "set substitute-path /work/linux_use/rk3566_capture_thread_project /home/ding/tspi/linux_use/rk3566_capture_thread_project",
+                    "ignoreFailures": false
+                },
+                {
+                    "description": "启用变量美化",
+                    "text": "-enable-pretty-printing",
+                    "ignoreFailures": true
+                }
+            ]
+        }
+    ]
+}

@@ -13,6 +13,14 @@
 /*
  * mpp_ret_ok
  * 统一检查 MPP_RET，失败时打印当前操作名，减少重复错误处理。
+ *
+ * 参数:
+ *   ret  MPP API 返回码。
+ *   what 当前检查的操作名，用于错误日志。
+ *
+ * 返回值:
+ *   0  表示 ret == MPP_OK。
+ *  -1  表示 MPP 调用失败。
  */
 static int mpp_ret_ok(MPP_RET ret, const char *what)
 {
@@ -24,6 +32,16 @@ static int mpp_ret_ok(MPP_RET ret, const char *what)
     return -1;
 }
 
+/*
+ * mpp_h264_rtsp_request_idr_cb
+ * RTSP PLAY 后由 RTSP 层回调，标记编码链路需要尽快输出 IDR。
+ *
+ * 参数:
+ *   opaque 回调上下文，实际类型是 mpp_h264_rtsp_t *。
+ *
+ * 返回值:
+ *   无。
+ */
 static void mpp_h264_rtsp_request_idr_cb(void *opaque)
 {
     mpp_h264_rtsp_t *streamer = (mpp_h264_rtsp_t *)opaque;
@@ -40,6 +58,17 @@ static void mpp_h264_rtsp_request_idr_cb(void *opaque)
     fprintf(stderr, "mpp_h264_rtsp: IDR requested after RTSP PLAY\n");
 }
 
+/*
+ * mpp_h264_rtsp_take_idr_request
+ * 读取并清除待处理的 IDR 请求标志。
+ *
+ * 参数:
+ *   streamer MPP + RTSP 推流上下文。
+ *
+ * 返回值:
+ *   1 表示存在一次待处理 IDR 请求。
+ *   0 表示没有请求或上下文不可用。
+ */
 static int mpp_h264_rtsp_take_idr_request(mpp_h264_rtsp_t *streamer)
 {
     int pending = 0;
@@ -56,6 +85,17 @@ static int mpp_h264_rtsp_take_idr_request(mpp_h264_rtsp_t *streamer)
     return pending;
 }
 
+/*
+ * mpp_h264_rtsp_take_debug_frame
+ * 读取调试帧计数，决定当前帧是否打印详细 H.264/编码日志。
+ *
+ * 参数:
+ *   streamer MPP + RTSP 推流上下文。
+ *
+ * 返回值:
+ *   1 表示当前帧需要打印调试信息。
+ *   0 表示不需要打印或上下文不可用。
+ */
 static int mpp_h264_rtsp_take_debug_frame(mpp_h264_rtsp_t *streamer)
 {
     int enabled = 0;
@@ -74,6 +114,16 @@ static int mpp_h264_rtsp_take_debug_frame(mpp_h264_rtsp_t *streamer)
     return enabled;
 }
 
+/*
+ * deinit_encoder
+ * 释放 MPP 编码器相关资源，包括编码配置、buffer group 和 MPP 上下文。
+ *
+ * 参数:
+ *   streamer MPP + RTSP 推流上下文。传入 NULL 时函数直接返回。
+ *
+ * 返回值:
+ *   无。
+ */
 static void deinit_encoder(mpp_h264_rtsp_t *streamer)
 {
     if (!streamer) {
@@ -97,6 +147,18 @@ static void deinit_encoder(mpp_h264_rtsp_t *streamer)
     }
 }
 
+/*
+ * find_h264_start_code
+ * 在 H.264 Annex-B 数据中查找 3 字节或 4 字节起始码。
+ *
+ * 参数:
+ *   data            搜索起始位置。
+ *   end             搜索结束位置，指向数据末尾后一字节。
+ *   start_code_size 输出参数，保存匹配到的起始码长度。
+ *
+ * 返回值:
+ *   找到时返回起始码地址；未找到时返回 NULL。
+ */
 static const uint8_t *find_h264_start_code(const uint8_t *data,
                                            const uint8_t *end,
                                            int *start_code_size)
@@ -119,6 +181,17 @@ static const uint8_t *find_h264_start_code(const uint8_t *data,
     return NULL;
 }
 
+/*
+ * debug_h264_packet_nals
+ * 解析并打印一段 H.264 packet 中包含的 NAL 类型和大小。
+ *
+ * 参数:
+ *   data H.264 packet 数据地址。
+ *   size H.264 packet 数据大小。
+ *
+ * 返回值:
+ *   无。
+ */
 static void debug_h264_packet_nals(const uint8_t *data, size_t size)
 {
     const uint8_t *end = data + size;
@@ -173,6 +246,13 @@ static void debug_h264_packet_nals(const uint8_t *data, size_t size)
 /*
  * configure_encoder
  * 配置 MPP H.264 编码参数，包括 NV12 输入、CBR 码控、帧率、GOP 和 profile。
+ *
+ * 参数:
+ *   streamer 已创建并初始化 MPP ctx/mpi 的推流上下文。
+ *
+ * 返回值:
+ *   0  表示编码参数配置成功。
+ *  -1  表示读取或写入 MPP 编码配置失败。
  */
 static int configure_encoder(mpp_h264_rtsp_t *streamer)
 {
@@ -232,6 +312,13 @@ static int configure_encoder(mpp_h264_rtsp_t *streamer)
 /*
  * init_encoder
  * 创建 MPP 编码上下文，初始化 AVC 编码器，并申请输入帧 buffer group。
+ *
+ * 参数:
+ *   streamer 推流上下文，函数会初始化其中的 MPP ctx/mpi 和 frame_group。
+ *
+ * 返回值:
+ *   0  表示编码器初始化成功。
+ *  -1  表示 MPP 创建、初始化、配置或 buffer group 申请失败。
  */
 static int init_encoder(mpp_h264_rtsp_t *streamer)
 {
@@ -259,6 +346,17 @@ static int init_encoder(mpp_h264_rtsp_t *streamer)
     return 0;
 }
 
+/*
+ * reset_encoder_for_idr
+ * 在已有编码输出后收到 PLAY 请求时，尝试 reset 编码器以便后续输出新 IDR。
+ *
+ * 参数:
+ *   streamer MPP + RTSP 推流上下文。
+ *
+ * 返回值:
+ *   0  表示 reset 成功。
+ *  -1  表示上下文非法、reset 不可用或 reset 失败。
+ */
 static int reset_encoder_for_idr(mpp_h264_rtsp_t *streamer)
 {
     MPP_RET ret;
@@ -286,6 +384,18 @@ static int reset_encoder_for_idr(mpp_h264_rtsp_t *streamer)
 /*
  * read_encoder_extra_data
  * 读取编码器输出的 SPS/PPS extra data，供 RTSP SDP 描述使用。
+ *
+ * 参数:
+ *   streamer MPP + RTSP 推流上下文。
+ *   out_data 输出参数，成功读取时保存 malloc 得到的 extra data 拷贝。
+ *   out_size 输出参数，保存 extra data 字节数。
+ *
+ * 返回值:
+ *   0  表示读取流程完成；没有 extra data 时 out_data 为 NULL、out_size 为 0。
+ *  -1  表示参数非法或内存分配失败。
+ *
+ * 注意:
+ *   调用者负责 free(*out_data)。
  */
 static int read_encoder_extra_data(mpp_h264_rtsp_t *streamer,
                                    uint8_t **out_data,
@@ -328,6 +438,14 @@ static int read_encoder_extra_data(mpp_h264_rtsp_t *streamer,
 /*
  * mpp_h264_rtsp_init
  * 初始化 MPP 编码器和 RTSP 服务；宽高必须来自实际摄像头输出格式。
+ *
+ * 参数:
+ *   streamer 推流上下文，函数会初始化 MPP 编码器、IDR 锁和 RTSP 服务。
+ *   cfg      编码和 RTSP 配置，包括宽高、fps、码率、端口和路径。
+ *
+ * 返回值:
+ *   0  表示初始化成功。
+ *  -1  表示参数非法、互斥锁初始化失败、MPP 初始化失败或 RTSP 初始化失败。
  */
 int mpp_h264_rtsp_init(mpp_h264_rtsp_t *streamer,
                        const mpp_h264_rtsp_config_t *cfg)
@@ -397,6 +515,13 @@ int mpp_h264_rtsp_init(mpp_h264_rtsp_t *streamer,
 /*
  * encode_one_packet
  * 从 MPP 编码器取一个 H.264 packet，并交给 RTSP/RTP 层发送。
+ *
+ * 参数:
+ *   streamer MPP + RTSP 推流上下文。
+ *
+ * 返回值:
+ *   0  表示取包流程完成；当前没有 packet 也返回 0。
+ *  -1  表示 encode_get_packet 失败。
  */
 static int encode_one_packet(mpp_h264_rtsp_t *streamer)
 {
@@ -451,6 +576,15 @@ static int encode_one_packet(mpp_h264_rtsp_t *streamer)
 /*
  * copy_nv12_to_mpp_buffer
  * 将采集得到的 NV12 数据复制到 MPP buffer；必要时按 hor/ver stride 补齐。
+ *
+ * 参数:
+ *   streamer 推流上下文，提供输入宽高、stride 和 MPP frame_size。
+ *   dst      MPP 输入 buffer 的用户态地址。
+ *   frame    原始 NV12 帧。函数只读取 frame，不接管 frame->data 所有权。
+ *
+ * 返回值:
+ *   0  表示复制成功。
+ *  -1  表示输入帧大小不足。
  */
 static int copy_nv12_to_mpp_buffer(mpp_h264_rtsp_t *streamer,
                                    void *dst,
@@ -496,6 +630,14 @@ static int copy_nv12_to_mpp_buffer(mpp_h264_rtsp_t *streamer,
 /*
  * mpp_h264_rtsp_send_frame
  * 校验输入 NV12 帧，送入 MPP 编码器，并尝试取出一包 H.264 输出。
+ *
+ * 参数:
+ *   streamer 已初始化的 MPP + RTSP 推流上下文。
+ *   frame    要编码的 NV12 原始帧。函数只读取 frame，不接管 frame->data 所有权。
+ *
+ * 返回值:
+ *   0  表示处理完成；没有播放客户端时会直接返回 0。
+ *  -1  表示参数非法、输入格式不支持、buffer 申请失败或编码失败。
  */
 int mpp_h264_rtsp_send_frame(mpp_h264_rtsp_t *streamer,
                              const video_frame_t *frame)
@@ -581,6 +723,12 @@ int mpp_h264_rtsp_send_frame(mpp_h264_rtsp_t *streamer,
 /*
  * mpp_h264_rtsp_deinit
  * 按依赖顺序释放 RTSP 服务、编码配置、buffer group 和 MPP 上下文。
+ *
+ * 参数:
+ *   streamer 要释放的 MPP + RTSP 推流上下文。传入 NULL 时函数直接返回。
+ *
+ * 返回值:
+ *   无。
  */
 void mpp_h264_rtsp_deinit(mpp_h264_rtsp_t *streamer)
 {
@@ -601,6 +749,12 @@ void mpp_h264_rtsp_deinit(mpp_h264_rtsp_t *streamer)
 /*
  * mpp_h264_rtsp_frames_in
  * 返回累计送入编码器的帧数。
+ *
+ * 参数:
+ *   streamer MPP + RTSP 推流上下文。
+ *
+ * 返回值:
+ *   累计送入编码器的帧数；streamer 为 NULL 时返回 0。
  */
 unsigned long mpp_h264_rtsp_frames_in(const mpp_h264_rtsp_t *streamer)
 {
@@ -610,6 +764,12 @@ unsigned long mpp_h264_rtsp_frames_in(const mpp_h264_rtsp_t *streamer)
 /*
  * mpp_h264_rtsp_packets_out
  * 返回编码器输出 packet 的累计数量。
+ *
+ * 参数:
+ *   streamer MPP + RTSP 推流上下文。
+ *
+ * 返回值:
+ *   累计输出的 H.264 packet 数；streamer 为 NULL 时返回 0。
  */
 unsigned long mpp_h264_rtsp_packets_out(const mpp_h264_rtsp_t *streamer)
 {
@@ -619,6 +779,12 @@ unsigned long mpp_h264_rtsp_packets_out(const mpp_h264_rtsp_t *streamer)
 /*
  * mpp_h264_rtsp_encode_errors
  * 返回编码或输入格式错误次数。
+ *
+ * 参数:
+ *   streamer MPP + RTSP 推流上下文。
+ *
+ * 返回值:
+ *   编码或输入格式错误累计次数；streamer 为 NULL 时返回 0。
  */
 unsigned long mpp_h264_rtsp_encode_errors(const mpp_h264_rtsp_t *streamer)
 {
@@ -628,6 +794,12 @@ unsigned long mpp_h264_rtsp_encode_errors(const mpp_h264_rtsp_t *streamer)
 /*
  * mpp_h264_rtsp_rtp_packets_sent
  * 透传底层 RTSP 服务的 RTP 发包统计。
+ *
+ * 参数:
+ *   streamer MPP + RTSP 推流上下文。
+ *
+ * 返回值:
+ *   底层 RTSP 服务累计发送的 RTP 包数；streamer 为 NULL 时返回 0。
  */
 unsigned long mpp_h264_rtsp_rtp_packets_sent(const mpp_h264_rtsp_t *streamer)
 {

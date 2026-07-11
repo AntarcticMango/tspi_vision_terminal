@@ -36,6 +36,12 @@ typedef struct udp_stream_packet_header {
 /*
  * clamp_u16
  * 将宽高等 int 参数压到 uint16_t 范围，避免写入包头时溢出。
+ *
+ * 参数:
+ *   value 要转换的整数值。
+ *
+ * 返回值:
+ *   value 对应的 uint16_t 值；小于 0 时返回 0，大于 UINT16_MAX 时返回 UINT16_MAX。
  */
 static uint16_t clamp_u16(int value)
 {
@@ -51,6 +57,17 @@ static uint16_t clamp_u16(int value)
 /*
  * parse_target_addr
  * 解析目标 IP 和端口，支持 IPv4/IPv6，返回可直接用于 sendto 的地址族。
+ *
+ * 参数:
+ *   host     目标 IP 字符串，支持 IPv4 或 IPv6。
+ *   port     目标 UDP 端口，范围 1-65535。
+ *   addr     输出参数，保存解析后的 socket 地址。
+ *   addr_len 输出参数，保存 addr 的实际长度。
+ *
+ * 返回值:
+ *   AF_INET   表示解析为 IPv4 地址。
+ *   AF_INET6  表示解析为 IPv6 地址。
+ *  -1         表示参数非法或地址解析失败。
  */
 static int parse_target_addr(const char *host,
                              int port,
@@ -88,6 +105,14 @@ static int parse_target_addr(const char *host,
  * 初始化 UDP socket、目标地址和复用发包缓冲区。
  *
  * max_datagram_size 可按网络 MTU 调整，默认 1400 通常适合普通以太网。
+ *
+ * 参数:
+ *   streamer UDP 推流器上下文，函数会初始化其中字段。
+ *   cfg      UDP 目标地址、端口和 datagram 大小配置。
+ *
+ * 返回值:
+ *   0  表示初始化成功。
+ *  -1  表示参数非法、地址解析失败、socket 创建失败或内存分配失败。
  */
 int udp_streamer_init(udp_streamer_t *streamer, const udp_streamer_config_t *cfg)
 {
@@ -147,6 +172,14 @@ int udp_streamer_init(udp_streamer_t *streamer, const udp_streamer_config_t *cfg
 /*
  * udp_streamer_send_frame
  * 将一帧原始数据按 payload_capacity 分片，每片带包头后通过 UDP 发出。
+ *
+ * 参数:
+ *   streamer 已初始化的 UDP 推流器。
+ *   frame    要发送的原始视频帧。函数只读取 frame，不接管 frame->data 所有权。
+ *
+ * 返回值:
+ *   0  表示当前帧所有分片都发送成功。
+ *  -1  表示参数非法、帧过大、sendto 失败或发生短发送。
  */
 int udp_streamer_send_frame(udp_streamer_t *streamer, const video_frame_t *frame)
 {
@@ -231,6 +264,12 @@ int udp_streamer_send_frame(udp_streamer_t *streamer, const video_frame_t *frame
 /*
  * udp_streamer_deinit
  * 关闭 UDP socket 并释放发包缓冲区；可安全处理未完全初始化的对象。
+ *
+ * 参数:
+ *   streamer 要释放的 UDP 推流器上下文。传入 NULL 时函数直接返回。
+ *
+ * 返回值:
+ *   无。
  */
 void udp_streamer_deinit(udp_streamer_t *streamer)
 {
@@ -250,6 +289,12 @@ void udp_streamer_deinit(udp_streamer_t *streamer)
 /*
  * udp_streamer_frames_sent
  * 读取完整帧发送成功计数。
+ *
+ * 参数:
+ *   streamer UDP 推流器上下文。
+ *
+ * 返回值:
+ *   成功发送的完整帧数量；streamer 为 NULL 时返回 0。
  */
 unsigned long udp_streamer_frames_sent(const udp_streamer_t *streamer)
 {
@@ -259,6 +304,12 @@ unsigned long udp_streamer_frames_sent(const udp_streamer_t *streamer)
 /*
  * udp_streamer_packets_sent
  * 读取 UDP 分片包发送成功计数。
+ *
+ * 参数:
+ *   streamer UDP 推流器上下文。
+ *
+ * 返回值:
+ *   成功发送的 UDP 分片包数量；streamer 为 NULL 时返回 0。
  */
 unsigned long udp_streamer_packets_sent(const udp_streamer_t *streamer)
 {
@@ -268,6 +319,12 @@ unsigned long udp_streamer_packets_sent(const udp_streamer_t *streamer)
 /*
  * udp_streamer_send_errors
  * 读取 UDP 发送失败计数，便于主循环打印链路状态。
+ *
+ * 参数:
+ *   streamer UDP 推流器上下文。
+ *
+ * 返回值:
+ *   发送失败或短发送累计次数；streamer 为 NULL 时返回 0。
  */
 unsigned long udp_streamer_send_errors(const udp_streamer_t *streamer)
 {

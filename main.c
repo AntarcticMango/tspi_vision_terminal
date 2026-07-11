@@ -38,6 +38,12 @@ static volatile sig_atomic_t g_running = 1;
 /*
  * on_signal
  * 捕获 SIGINT/SIGTERM，把主循环退出标志置 0。
+ *
+ * 参数:
+ *   signo 收到的信号编号，本函数不区分具体信号。
+ *
+ * 返回值:
+ *   无。
  */
 static void on_signal(int signo)
 {
@@ -50,6 +56,13 @@ static void on_signal(int signo)
  * 将 V4L2 FourCC 像素格式转换成日志中可读的 4 字符串。
  *
  * 例如 V4L2_PIX_FMT_NV12 会在日志中显示为 "NV12"。
+ *
+ * 参数:
+ *   fmt V4L2 FourCC 像素格式整数。
+ *   out 输出缓冲区，长度至少为 5，用于保存 4 字符字符串和结尾 '\0'。
+ *
+ * 返回值:
+ *   无。
  */
 static void fourcc_to_string(uint32_t fmt, char out[5])
 {
@@ -63,6 +76,12 @@ static void fourcc_to_string(uint32_t fmt, char out[5])
 /*
  * now_sec
  * 读取单调时钟并转换成秒，用于统计运行时长和平均帧率。
+ *
+ * 参数:
+ *   无。
+ *
+ * 返回值:
+ *   当前 CLOCK_MONOTONIC 时间，单位秒。
  */
 static double now_sec(void)
 {
@@ -74,6 +93,12 @@ static double now_sec(void)
 /*
  * usage
  * 打印命令行参数说明，是用户运行 ./rk_capture_demo -h 时看到的帮助信息。
+ *
+ * 参数:
+ *   prog 程序名，通常来自 argv[0]。
+ *
+ * 返回值:
+ *   无。
  */
 static void usage(const char *prog)
 {
@@ -123,6 +148,12 @@ typedef struct app_config {
 /*
  * app_config_set_defaults
  * 设置所有运行参数默认值；后续命令行解析只覆盖用户显式传入的字段。
+ *
+ * 参数:
+ *   cfg 要初始化的运行配置结构。
+ *
+ * 返回值:
+ *   无。
  */
 static void app_config_set_defaults(app_config_t *cfg)
 {
@@ -142,6 +173,16 @@ static void app_config_set_defaults(app_config_t *cfg)
  *
  * start 是第一个待解析 argv 下标；旧版 UDP 位置参数由 parse_args 先处理掉。
  * 这个函数只负责把字符串参数写入 app_config_t，不初始化任何硬件或网络资源。
+ *
+ * 参数:
+ *   cfg   输出配置，解析结果会写入这里。
+ *   argc  命令行参数数量。
+ *   argv  命令行参数数组。
+ *   start 从 argv[start] 开始解析命名选项。
+ *
+ * 返回值:
+ *   0  表示解析成功。
+ *  -1  表示参数缺失或遇到未知选项。
  */
 static int parse_named_options(app_config_t *cfg, int argc, char *argv[], int start)
 {
@@ -190,6 +231,16 @@ static int parse_named_options(app_config_t *cfg, int argc, char *argv[], int st
  *
  * 这里是命令行兼容逻辑的唯一入口，main 只使用最终得到的 app_config_t。
  * 返回 1 表示只打印帮助，0 表示解析成功，-1 表示参数错误。
+ *
+ * 参数:
+ *   argc 命令行参数数量。
+ *   argv 命令行参数数组。
+ *   cfg  输出配置，解析成功后保存最终运行参数。
+ *
+ * 返回值:
+ *   1  表示用户请求帮助。
+ *   0  表示解析成功。
+ *  -1  表示参数错误。
  */
 static int parse_args(int argc, char *argv[], app_config_t *cfg)
 {
@@ -236,6 +287,14 @@ static int parse_args(int argc, char *argv[], app_config_t *cfg)
  * Demo 入口，按“解析参数 -> 初始化模块 -> 启动采集 -> 消费帧 -> 清理资源”的顺序执行。
  *
  * 这个函数不直接操作 V4L2 细节、队列锁或 RTP 封包细节，而是调用各模块提供的接口。
+ *
+ * 参数:
+ *   argc 命令行参数数量。
+ *   argv 命令行参数数组。
+ *
+ * 返回值:
+ *   0  表示正常退出。
+ *  -1  表示参数错误或初始化/运行失败。
  */
 int main(int argc, char *argv[])
 {
