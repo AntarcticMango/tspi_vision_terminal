@@ -7,8 +7,30 @@
 #include <netinet/in.h>
 
 #define RTSP_H264_MAX_CLIENTS 8
+#define RTSP_CLIENT_IP_MAX 64
+#define RTSP_H264_CLIENT_NOT_FOUND (-2)
 
 typedef struct rtsp_h264_packet rtsp_h264_packet_t;
+
+/* HTTP 控制面等观察者使用的单客户端只读快照。 */
+typedef struct rtsp_h264_client_info {
+    char ip[RTSP_CLIENT_IP_MAX];
+    uint16_t rtsp_port;
+    uint16_t rtp_port;
+    char session_id[32];
+    char state[16];
+    int64_t connected_at_unix;
+    double connected_seconds;
+    unsigned long rtp_packets_sent;
+} rtsp_h264_client_info_t;
+
+typedef struct rtsp_h264_clients_snapshot {
+    int active_clients;
+    int playing_clients;
+    int capacity;
+    int client_count;
+    rtsp_h264_client_info_t clients[RTSP_H264_MAX_CLIENTS];
+} rtsp_h264_clients_snapshot_t;
 
 /*
  * rtsp_h264_server_config_t
@@ -56,6 +78,11 @@ typedef struct rtsp_h264_client {
     /* PLAY 前由 SETUP 填好的客户端 RTP 目标地址。 */
     struct sockaddr_storage rtp_addr;
     socklen_t rtp_addr_len;
+    /* accept 时记录的 RTSP TCP 对端地址和连接时刻。 */
+    struct sockaddr_storage peer_addr;
+    socklen_t peer_addr_len;
+    int64_t connected_at_unix;
+    double connected_monotonic;
     /* 该客户端独立的 RTP 包序号。 */
     uint16_t seq;
     /* 该客户端累计发送成功的 RTP 包数量。 */
@@ -129,6 +156,14 @@ int rtsp_h264_server_send_h264(rtsp_h264_server_t *server,
 
 /* 返回当前是否至少有一个客户端处于 PLAY 状态。 */
 int rtsp_h264_server_has_playing_client(rtsp_h264_server_t *server);
+
+/* 一次加锁复制当前在线客户端，返回后调用者可在锁外生成 JSON。 */
+int rtsp_h264_server_clients_snapshot(rtsp_h264_server_t *server,
+                                      rtsp_h264_clients_snapshot_t *snapshot);
+
+/* 按 Session 主动关闭一个在线客户端；不存在时返回 RTSP_H264_CLIENT_NOT_FOUND。 */
+int rtsp_h264_server_disconnect_client(rtsp_h264_server_t *server,
+                                       const char *session_id);
 
 /* 返回累计 RTP 包数量。 */
 unsigned long rtsp_h264_server_rtp_packets_sent(const rtsp_h264_server_t *server);

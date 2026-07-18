@@ -2,6 +2,7 @@
 #define MPP_H264_RTSP_H
 
 #include "frame_queue.h"
+#include "h264_recorder.h"
 #include "rtsp_h264_server.h"
 
 #include <stddef.h>
@@ -32,6 +33,8 @@ typedef struct mpp_h264_rtsp_config {
     int rtsp_port;
     /* RTSP 路径；NULL 使用 live。 */
     const char *rtsp_path;
+    /* 裸 H.264 录像目录；NULL 使用 ./recordings。 */
+    const char *record_dir;
 } mpp_h264_rtsp_config_t;
 
 /*
@@ -61,7 +64,10 @@ typedef struct mpp_h264_rtsp {
     pthread_mutex_t idr_mutex;
     int idr_mutex_initialized;
     int idr_request_pending;
+    int restart_request_pending;
     int idr_debug_frames_remaining;
+    /* 编码 packet 的异步文件录像器。 */
+    h264_recorder_t recorder;
     /* 内置 RTSP/RTP H.264 发送器。 */
     rtsp_h264_server_t rtsp_server;
     /* 编码输入、输出包和错误统计。 */
@@ -78,6 +84,18 @@ int mpp_h264_rtsp_init(mpp_h264_rtsp_t *streamer,
 int mpp_h264_rtsp_send_frame(mpp_h264_rtsp_t *streamer,
                              const video_frame_t *frame);
 
+/* 线程安全地请求编码线程在下一帧尽快产生 IDR。 */
+int mpp_h264_rtsp_request_idr(mpp_h264_rtsp_t *streamer);
+
+/* 线程安全地请求编码线程重置编码器并输出新的 IDR。 */
+int mpp_h264_rtsp_request_restart(mpp_h264_rtsp_t *streamer);
+
+/* 开始/停止保存裸 H.264 录像。 */
+int mpp_h264_rtsp_record_start(mpp_h264_rtsp_t *streamer);
+int mpp_h264_rtsp_record_stop(mpp_h264_rtsp_t *streamer);
+void mpp_h264_rtsp_record_snapshot(mpp_h264_rtsp_t *streamer,
+                                   h264_recorder_snapshot_t *snapshot);
+
 /* 释放 RTSP 服务、MPP 编码器配置和 buffer 池。 */
 void mpp_h264_rtsp_deinit(mpp_h264_rtsp_t *streamer);
 
@@ -92,5 +110,13 @@ unsigned long mpp_h264_rtsp_encode_errors(const mpp_h264_rtsp_t *streamer);
 
 /* 返回底层 RTSP/RTP 实际发送的 RTP 包数量。 */
 unsigned long mpp_h264_rtsp_rtp_packets_sent(const mpp_h264_rtsp_t *streamer);
+
+/* 返回当前 RTSP 在线/播放客户端的线程安全快照。 */
+int mpp_h264_rtsp_clients_snapshot(mpp_h264_rtsp_t *streamer,
+                                   rtsp_h264_clients_snapshot_t *snapshot);
+
+/* 按 RTSP Session 主动断开客户端。 */
+int mpp_h264_rtsp_disconnect_client(mpp_h264_rtsp_t *streamer,
+                                    const char *session_id);
 
 #endif

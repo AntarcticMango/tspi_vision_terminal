@@ -64,6 +64,8 @@ typedef struct camera_context {
     uint32_t pixelformat;
     /* 多平面格式的 plane 数量，用于 DQBUF/QBUF 和数据拷贝。 */
     unsigned int num_planes;
+    /* VIDIOC_G_FMT 返回的各 plane 行跨度。 */
+    unsigned int plane_strides[VIDEO_MAX_PLANES];
 
     /* 采集线程循环标志，camera_stop 会清零让线程退出。 */
     int running;

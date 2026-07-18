@@ -2,7 +2,7 @@
 
 本项目是一个面向 RK3566 平台的 V4L2 摄像头采集 Demo。当前主链路是从 V4L2 摄像头采集 NV12 原始帧，经线程安全队列交给主线程消费，并按需输出到 UDP 原始帧推流或 Rockchip MPP H.264 + RTSP 推流。
 
-默认构建只包含采集、队列、统计和 UDP 原始帧推流；MPP H.264 + RTSP 是可选功能，需要显式打开 `ENABLE_MPP_RTSP=1`，并依赖 Rockchip MPP 头文件和运行库。
+默认构建包含采集、队列、统计、UDP 原始帧推流和 HTTP 控制面；MPP H.264 + RTSP 是可选功能，需要显式打开 `ENABLE_MPP_RTSP=1`，并依赖 Rockchip MPP 头文件和运行库。
 
 ## 功能概览
 
@@ -15,7 +15,10 @@
 | 主线程统计 | 已实现 | 统计帧数、平均 FPS、队列长度、丢帧数和帧大小 |
 | UDP 原始帧推流 | 已实现 | 将原始帧按 UDP datagram 分片发送，带自定义分片包头 |
 | MPP H.264 编码 | 可选实现 | 将 NV12 输入送入 Rockchip MPP 编码为 H.264 |
-| RTSP 推流 | 可选实现 | 内置轻量 RTSP server，发送 H.264 over RTP |
+| RTSP 推流 | 可选实现 | 内置轻量 RTSP server，发送 H.264 over RTP，跟踪在线与播放客户端 |
+| Web 状态与控制 | 已实现 | 浏览器控制台、`GET /status` 查询 JSON、CPU/内存/网络监控和推流控制 |
+| H.264 录像 | 已实现 | 独立写盘线程、有界队列、开始/停止控制和临时文件安全落盘 |
+| JPEG 网页预览 | 已实现 | 最新帧覆盖、独立 JPEG 线程、`GET /snapshot.jpg` 和浏览器定时刷新 |
 | 优雅退出 | 已实现 | 支持 `SIGINT` / `SIGTERM`，退出时释放采集、队列和推流资源 |
 
 ## 目录结构
@@ -29,6 +32,13 @@
 ├── udp_streamer.c/.h
 ├── mpp_h264_rtsp.c/.h
 ├── rtsp_h264_server.c/.h
+├── app_stats.c/.h
+├── http_control_server.c/.h
+├── http_control_page.c/.h
+├── system_metrics.c/.h
+├── h264_recorder.c/.h
+├── preview_frame_store.c/.h
+├── jpeg_preview.c/.h
 ├── compile_commands.json
 └── FEATURES.md
 ```
@@ -40,6 +50,13 @@
 - `udp_streamer.*`：原始帧 UDP 分片发送。
 - `mpp_h264_rtsp.*`：Rockchip MPP H.264 编码与 RTSP server 对接。
 - `rtsp_h264_server.*`：轻量 RTSP/RTP server，负责 DESCRIBE/SETUP/PLAY 和 H.264 RTP 封包。
+- `app_stats.*`：向日志和 HTTP 提供线程安全的统一状态快照。
+- `http_control_server.*`：轻量 HTTP server，提供状态查询和 IDR 控制接口。
+- `http_control_page.*`：编译进程序的离线 Web 控制台，不需要额外部署网页文件。
+- `system_metrics.*`：读取 `/proc/stat` 和 `/proc/meminfo`，提供 CPU 与内存资源快照。
+- `h264_recorder.*`：异步保存编码后的裸 H.264 packet，避免磁盘写入阻塞媒体线程。
+- `preview_frame_store.*`：容量为 1 的最新帧存储，预览来不及处理时覆盖旧帧。
+- `jpeg_preview.*`：限频取得 NV12 帧，缩放并通过 libjpeg 生成浏览器快照。
 - `main.c`：参数解析、模块初始化、主消费循环、统计和退出清理。
 
 ## 数据流
@@ -106,7 +123,22 @@ main.o
 camera_capture.o
 frame_queue.o
 udp_streamer.o
+app_stats.o
+http_control_server.o
+http_control_page.o
+system_metrics.o
+preview_frame_store.o
+jpeg_preview.o
 ```
+
+JPEG 预览默认开启，需要交叉工具链 sysroot 中存在 `jpeglib.h` 和 `libjpeg`。在 Buildroot
+配置中启用 JPEG/libjpeg 后重新生成 SDK；如果暂时不需要预览，可关闭：
+
+```bash
+make ENABLE_JPEG_PREVIEW=0
+```
+
+HTTP 控制面默认开启；如需裁剪可使用 `make ENABLE_HTTP_CONTROL=0`。
 
 启用 MPP H.264 + RTSP：
 
@@ -119,6 +151,7 @@ make ENABLE_MPP_RTSP=1
 ```text
 mpp_h264_rtsp.o
 rtsp_h264_server.o
+h264_recorder.o
 ```
 
 如果 MPP 头文件或库不在默认搜索路径，通过 `MPP_CFLAGS` 和 `MPP_LDLIBS` 指定：
@@ -158,6 +191,72 @@ make clean
 | UDP 原始帧推流 | `./rk_capture_demo /dev/video0 1280 720 30 --udp 192.168.1.10 5000` |
 | RTSP H.264 推流 | `./rk_capture_demo /dev/video0 1280 720 30 --rtsp` |
 | 同时启用 UDP 和 RTSP | `./rk_capture_demo /dev/video0 1280 720 30 --udp 192.168.1.10 5000 --rtsp` |
+
+HTTP 默认监听 `8080`，可通过 `--http-port` 修改：
+
+```bash
+# 浏览器打开：http://<board-ip>:8080/
+curl http://<board-ip>:8080/status
+curl http://<board-ip>:8080/clients
+curl http://<board-ip>:8080/snapshot.jpg --output snapshot.jpg
+curl -X POST http://<board-ip>:8080/control/idr
+curl -X POST http://<board-ip>:8080/control/record/start
+curl -X POST http://<board-ip>:8080/control/record/stop
+curl -X POST http://<board-ip>:8080/control/stream/restart
+# Session 从 GET /clients 返回值中选择
+curl -X POST http://<board-ip>:8080/control/client/disconnect/00000001
+```
+
+Web 控制台每秒刷新 CPU、内存、采集、队列、编码、RTSP、RTP 和录像状态，并提供“请求 IDR”、
+“开始录像”、“停止录像”和“重启推流”按钮。
+页面与 API 由同一个 HTTP server 提供，不依赖外部 CDN 或静态文件，也没有跨域配置要求。
+
+`/status` 的 `rtsp` 对象包含活动连接数、正在播放数和最大客户端数。`GET /clients`
+返回当前在线 RTSP 客户端的 IP、RTSP/RTP 端口、Session、状态、连接时间、在线时长和该客户端累计
+RTP 包数；Web 控制台中的“RTSP 客户端”表格每秒同步刷新。状态包括 `connected`、
+`setup` 和 `playing`。客户端发送 TEARDOWN、关闭 TCP 连接或发生读错误后会立即从下一次
+快照中移除，不保留离线历史记录。
+
+客户端表格支持按 Session 选择并主动断开连接。确认后网页调用
+`POST /control/client/disconnect/<session>`；成功时对应 RTSP TCP socket 被关闭，客户端立即
+从在线列表移除。HTTP 控制面目前没有登录认证，只应部署在可信管理网络中。
+
+`/status` 的 `system` 对象包含 CPU 区间使用率、可用内存和总内存。网页使用
+`MemAvailable` 展示“内存空闲”；旧内核没有该字段时回退为缓存、缓冲区和空闲页估算值。
+
+网页“网络速率”显示开发板所有非回环网卡的汇总下载（RX）和上传（TX）速率，数据来自
+`/proc/net/dev` 相邻采样的字节差值。该数值包含 RTSP、HTTP、SSH 等整机网络流量，不等同于
+单路视频的编码码率。
+
+控制台还会以约 1.3 FPS 请求 `/snapshot.jpg`。预览编码线程最多接收约 2 FPS 的帧，输出尺寸
+限制在 `640×360` 范围内并保持原始宽高比，JPEG 质量默认 75。HTTP 线程只发送已经生成的
+JPEG，不参与颜色转换或编码；第一张快照尚未生成时接口返回 HTTP 503。
+
+`/status` 的 `preview` 对象包含启用状态、累计预览帧、错误数、输出尺寸和快照年龄。预览帧
+存储容量为 1，新帧会覆盖未处理旧帧，避免预览延迟持续增长。
+
+录像保存为裸 H.264 文件，默认目录是程序工作目录下的 `./recordings`。录像过程中先写入
+`.h264.part` 临时文件，停止成功后重命名为 `.h264`。开始录像会请求新的 IDR；录像写盘使用
+独立线程和 64 packet 有界队列，不会直接阻塞编码线程。可通过以下参数修改目录：
+
+```bash
+--record-dir /data/recordings
+```
+
+录像器会创建最后一级目录；如果使用 `/data/recordings`，请确保其父目录 `/data` 已存在且进程
+拥有写权限。目录不可写时不影响 RTSP 启动，但“开始录像”会返回失败。
+
+播放已完成的裸 H.264 文件：
+
+```bash
+ffplay /data/recordings/record_YYYYMMDD_HHMMSS_mmm.h264
+```
+
+“重启推流”会由媒体线程重置 MPP 编码器并产生新的 IDR，同时保留 RTSP 监听 socket 和当前
+客户端连接；它不是重启整个进程。
+
+IDR、录像和重启推流控制都需要以 `ENABLE_MPP_RTSP=1` 构建并在运行时传入 `--rtsp`；
+编码器不可用时相应接口返回 HTTP 503。
 
 RTSP 参数可按需追加：
 
@@ -210,6 +309,8 @@ ffplay rtsp://<board-ip>:8554/live
 | `--rtsp-port <port>` | RTSP 监听端口，默认 `8554` |
 | `--rtsp-path <path>` | RTSP 路径，默认 `live` |
 | `--rtsp-bitrate <bps>` | H.264 目标码率，默认 `4000000` |
+| `--http-port <port>` | HTTP 控制面监听端口，默认 `8080` |
+| `--record-dir <directory>` | 裸 H.264 录像目录，默认 `./recordings` |
 
 兼容旧版 UDP 位置参数：
 

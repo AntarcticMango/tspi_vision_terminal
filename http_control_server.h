@@ -1,0 +1,75 @@
+#ifndef HTTP_CONTROL_SERVER_H
+#define HTTP_CONTROL_SERVER_H
+
+#include "app_stats.h"
+#include "rtsp_h264_server.h"
+#include "system_metrics.h"
+#ifdef ENABLE_JPEG_PREVIEW
+#include "jpeg_preview.h"
+#endif
+
+#include <pthread.h>
+#include <stdatomic.h>
+
+/*
+ * HTTP 控制命令回调。
+ * HTTP 模块只负责解析命令，不依赖具体编码器；返回 0 表示命令已接受，
+ * 返回负值表示编码链路不可用，HTTP 层据此响应 503。
+ */
+typedef int (*http_control_command_fn)(void *opaque);
+typedef int (*http_clients_snapshot_fn)(void *opaque,
+                                        rtsp_h264_clients_snapshot_t *snapshot);
+typedef int (*http_disconnect_client_fn)(void *opaque, const char *session_id);
+
+/* HTTP server 启动配置，调用 start 后其中的指针必须保持有效直到 stop 返回。 */
+typedef struct http_control_server_config {
+    /* TCP 监听端口，合法范围 1~65535。 */
+    int port;
+    /* GET /status 使用的线程安全统一统计对象，不可为 NULL。 */
+    app_stats_t *stats;
+    /* POST /control/idr 使用的可选回调；NULL 表示编码器不可用。 */
+    http_control_command_fn request_idr;
+    http_control_command_fn start_recording;
+    http_control_command_fn stop_recording;
+    http_control_command_fn restart_stream;
+    void *control_opaque;
+    /* GET /clients 和 /status 的 RTSP 客户端计数来源；NULL 返回空列表。 */
+    http_clients_snapshot_fn clients_snapshot;
+    /* 按 Session 断开 RTSP 客户端；返回 -2 表示该 Session 已不在线。 */
+    http_disconnect_client_fn disconnect_rtsp_client;
+#ifdef ENABLE_JPEG_PREVIEW
+    jpeg_preview_t *preview;
+#endif
+} http_control_server_config_t;
+
+/* HTTP server 运行态，由 start/stop 管理，上层不应直接修改字段。 */
+typedef struct http_control_server {
+    /* 监听 socket；未创建或已关闭时为 -1。 */
+    int listen_fd;
+    int port;
+    /* 主线程与 HTTP 线程共享的退出标志。 */
+    atomic_int running;
+    pthread_t thread;
+    /* 外部对象均不转移所有权，必须比 HTTP 线程存活更久。 */
+    app_stats_t *stats;
+    http_control_command_fn request_idr;
+    http_control_command_fn start_recording;
+    http_control_command_fn stop_recording;
+    http_control_command_fn restart_stream;
+    void *control_opaque;
+    http_clients_snapshot_fn clients_snapshot;
+    http_disconnect_client_fn disconnect_rtsp_client;
+    /* 仅由单个 HTTP 工作线程采样，无需占用媒体主线程。 */
+    system_metrics_t system_metrics;
+#ifdef ENABLE_JPEG_PREVIEW
+    jpeg_preview_t *preview;
+#endif
+} http_control_server_t;
+
+/* 创建监听 socket 并启动后台 HTTP 线程。 */
+int http_control_server_start(http_control_server_t *server,
+                              const http_control_server_config_t *cfg);
+/* 唤醒并等待 HTTP 线程退出，然后释放监听 socket；可用于正常退出清理。 */
+void http_control_server_stop(http_control_server_t *server);
+
+#endif

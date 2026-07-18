@@ -1,14 +1,16 @@
 /*
  * main.c
- * 项目总入口，负责把各个模块串成一条采集/推流链路。
+ * 项目总入口，负责把采集、推流、统一统计和 HTTP 控制模块串成完整链路。
  *
  * 整体思路：
- * 1. 解析命令行参数，得到摄像头、UDP、RTSP 配置。
+ * 1. 解析命令行参数，得到摄像头、UDP、RTSP 和 HTTP 配置。
  * 2. 创建 frame_queue，作为采集线程和主线程之间的缓冲。
  * 3. 初始化 V4L2 摄像头模块，采集线程后续会不断往队列里放帧。
  * 4. 按参数可选初始化 UDP 原始帧输出或 MPP H.264 + RTSP 输出。
- * 5. 主线程循环从队列取帧，统计信息，并把帧送到启用的输出模块。
- * 6. 收到 Ctrl+C 或停止信号后，按相反顺序释放资源。
+ * 5. 初始化线程安全的统一 stats、JPEG 预览线程，并按编译选项启动 HTTP 控制线程。
+ * 6. 主线程循环消费帧、驱动输出模块，并按 2 FPS 向预览存储投递最新帧。
+ * 7. HTTP 线程通过 GET /status 读取 stats，通过 GET /snapshot.jpg 返回预览。
+ * 8. 收到 Ctrl+C 或停止信号后，依次停止 HTTP、采集和输出模块并释放资源。
  */
 
 #include <signal.h>
@@ -17,9 +19,19 @@
 #include <string.h>
 #include <time.h>
 
+#include "app_stats.h"
 #include "camera_capture.h"
 #include "frame_queue.h"
 #include "udp_streamer.h"
+
+#ifdef ENABLE_JPEG_PREVIEW
+#include "jpeg_preview.h"
+#include "preview_frame_store.h"
+#endif
+
+#ifdef ENABLE_HTTP_CONTROL
+#include "http_control_server.h"
+#endif
 
 #ifdef ENABLE_MPP_RTSP
 #include "mpp_h264_rtsp.h"
@@ -90,6 +102,64 @@ static double now_sec(void)
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1000000000.0;
 }
 
+#if defined(ENABLE_HTTP_CONTROL) && defined(ENABLE_MPP_RTSP)
+typedef struct http_media_control_context {
+    mpp_h264_rtsp_t *streamer;
+    app_stats_t *stats;
+} http_media_control_context_t;
+
+static void sync_recording_stats(http_media_control_context_t *context)
+{
+    h264_recorder_snapshot_t snapshot;
+    mpp_h264_rtsp_record_snapshot(context->streamer, &snapshot);
+    app_stats_update_recording(context->stats, snapshot.active,
+                               snapshot.bytes_written, snapshot.packets_written,
+                               snapshot.packets_dropped, snapshot.files_completed,
+                               snapshot.current_path);
+}
+
+static int http_request_idr(void *opaque)
+{
+    http_media_control_context_t *context = opaque;
+    return mpp_h264_rtsp_request_idr(context->streamer);
+}
+
+static int http_start_recording(void *opaque)
+{
+    http_media_control_context_t *context = opaque;
+    int ret = mpp_h264_rtsp_record_start(context->streamer);
+    sync_recording_stats(context);
+    return ret;
+}
+
+static int http_stop_recording(void *opaque)
+{
+    http_media_control_context_t *context = opaque;
+    int ret = mpp_h264_rtsp_record_stop(context->streamer);
+    sync_recording_stats(context);
+    return ret;
+}
+
+static int http_restart_stream(void *opaque)
+{
+    http_media_control_context_t *context = opaque;
+    return mpp_h264_rtsp_request_restart(context->streamer);
+}
+
+static int http_clients_snapshot(void *opaque,
+                                 rtsp_h264_clients_snapshot_t *snapshot)
+{
+    http_media_control_context_t *context = opaque;
+    return mpp_h264_rtsp_clients_snapshot(context->streamer, snapshot);
+}
+
+static int http_disconnect_rtsp_client(void *opaque, const char *session_id)
+{
+    http_media_control_context_t *context = opaque;
+    return mpp_h264_rtsp_disconnect_client(context->streamer, session_id);
+}
+#endif
+
 /*
  * usage
  * 打印命令行参数说明，是用户运行 ./rk_capture_demo -h 时看到的帮助信息。
@@ -116,6 +186,8 @@ static void usage(const char *prog)
     fprintf(stderr, "  --rtsp-port <port>         RTSP listen port, default 8554\n");
     fprintf(stderr, "  --rtsp-path <path>         RTSP path, default live\n");
     fprintf(stderr, "  --rtsp-bitrate <bps>       H.264 bitrate, default 4000000\n");
+    fprintf(stderr, "  --http-port <port>         HTTP control port, default 8080\n");
+    fprintf(stderr, "  --record-dir <directory>   H.264 recording directory, default ./recordings\n");
     fprintf(stderr, "Legacy UDP form is still accepted: %s [device] [width] [height] [fps] <ip> <port>\n", prog);
 }
 
@@ -143,6 +215,10 @@ typedef struct app_config {
     int rtsp_port;
     int rtsp_bitrate;
     const char *rtsp_path;
+
+    /* HTTP 状态与控制服务监听端口；编译启用时默认监听 8080。 */
+    int http_port;
+    const char *record_dir;
 } app_config_t;
 
 /*
@@ -165,11 +241,13 @@ static void app_config_set_defaults(app_config_t *cfg)
     cfg->rtsp_port = 8554;
     cfg->rtsp_bitrate = 4000000;
     cfg->rtsp_path = "live";
+    cfg->http_port = 8080;
+    cfg->record_dir = "./recordings";
 }
 
 /*
  * parse_named_options
- * 解析 --udp/--rtsp 等命名选项。
+ * 解析 --udp、--rtsp、--http-port 等命名选项。
  *
  * start 是第一个待解析 argv 下标；旧版 UDP 位置参数由 parse_args 先处理掉。
  * 这个函数只负责把字符串参数写入 app_config_t，不初始化任何硬件或网络资源。
@@ -216,6 +294,18 @@ static int parse_named_options(app_config_t *cfg, int argc, char *argv[], int st
                 return -1;
             }
             cfg->rtsp_bitrate = atoi(argv[i + 1]);
+            i += 2;
+        } else if (strcmp(argv[i], "--http-port") == 0) {
+            if (i + 1 >= argc) {
+                return -1;
+            }
+            cfg->http_port = atoi(argv[i + 1]);
+            i += 2;
+        } else if (strcmp(argv[i], "--record-dir") == 0) {
+            if (i + 1 >= argc) {
+                return -1;
+            }
+            cfg->record_dir = argv[i + 1];
             i += 2;
         } else {
             return -1;
@@ -284,7 +374,8 @@ static int parse_args(int argc, char *argv[], app_config_t *cfg)
 
 /*
  * main
- * Demo 入口，按“解析参数 -> 初始化模块 -> 启动采集 -> 消费帧 -> 清理资源”的顺序执行。
+ * Demo 入口，按“解析参数 -> 初始化媒体模块 -> 初始化 stats/HTTP ->
+ * 启动采集 -> 消费帧并更新状态 -> 清理资源”的顺序执行。
  *
  * 这个函数不直接操作 V4L2 细节、队列锁或 RTP 封包细节，而是调用各模块提供的接口。
  *
@@ -324,10 +415,16 @@ int main(int argc, char *argv[])
     (void)args.rtsp_port;
     (void)args.rtsp_bitrate;
     (void)args.rtsp_path;
+    (void)args.record_dir;
 #endif
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
+
+    if (args.http_port <= 0 || args.http_port > 65535) {
+        fprintf(stderr, "error: HTTP port must be between 1 and 65535\n");
+        return -1;
+    }
 
     /* 2. 创建帧队列：camera_capture 生产帧，main 消费帧。 */
     /* 帧队列连接采集线程和主线程，容量 8 表示最多缓存 8 帧。 */
@@ -355,6 +452,33 @@ int main(int argc, char *argv[])
         return -1;
     }
 
+#ifdef ENABLE_JPEG_PREVIEW
+    preview_frame_store_t preview_store;
+    jpeg_preview_t jpeg_preview;
+    jpeg_preview_config_t preview_cfg = {
+        .source_width = camera.width,
+        .source_height = camera.height,
+        .max_width = 640,
+        .max_height = 360,
+        .fps = 2,
+        .quality = 75,
+        .frame_store = &preview_store,
+    };
+    if (preview_frame_store_init(&preview_store) < 0) {
+        fprintf(stderr, "preview_frame_store_init failed\n");
+        camera_deinit(&camera);
+        frame_queue_destroy(queue);
+        return -1;
+    }
+    if (jpeg_preview_init(&jpeg_preview, &preview_cfg) < 0) {
+        fprintf(stderr, "jpeg_preview_init failed\n");
+        preview_frame_store_deinit(&preview_store);
+        camera_deinit(&camera);
+        frame_queue_destroy(queue);
+        return -1;
+    }
+#endif
+
     udp_streamer_t streamer;
     int udp_enabled = 0;
     memset(&streamer, 0, sizeof(streamer));
@@ -374,6 +498,10 @@ int main(int argc, char *argv[])
 
         if (udp_streamer_init(&streamer, &stream_cfg) < 0) {
             fprintf(stderr, "udp_streamer_init failed\n");
+#ifdef ENABLE_JPEG_PREVIEW
+            jpeg_preview_deinit(&jpeg_preview);
+            preview_frame_store_deinit(&preview_store);
+#endif
             camera_deinit(&camera);
             frame_queue_destroy(queue);
             return -1;
@@ -397,11 +525,16 @@ int main(int argc, char *argv[])
             .bitrate = args.rtsp_bitrate,
             .rtsp_port = args.rtsp_port,
             .rtsp_path = args.rtsp_path,
+            .record_dir = args.record_dir,
         };
 
         if (mpp_h264_rtsp_init(&rtsp_streamer, &rtsp_cfg) < 0) {
             fprintf(stderr, "mpp_h264_rtsp_init failed\n");
             udp_streamer_deinit(&streamer);
+#ifdef ENABLE_JPEG_PREVIEW
+            jpeg_preview_deinit(&jpeg_preview);
+            preview_frame_store_deinit(&preview_store);
+#endif
             camera_deinit(&camera);
             frame_queue_destroy(queue);
             return -1;
@@ -411,14 +544,108 @@ int main(int argc, char *argv[])
     }
 #endif
 
-    /* 6. 启动摄像头采集线程，之后 frame_queue 会开始收到 video_frame_t。 */
-    /* 所有输出模块准备好之后再启动摄像头，防止启动后帧已经来了但消费者没准备好。 */
-    if (camera_start(&camera) < 0) {
-        fprintf(stderr, "camera_start failed\n");
+    /* 6. 创建统一 stats；主线程写入流水线数据，HTTP 线程读取一致性快照。 */
+    app_stats_t app_stats;
+    if (app_stats_init(&app_stats) < 0) {
+        fprintf(stderr, "app_stats_init failed\n");
 #ifdef ENABLE_MPP_RTSP
         mpp_h264_rtsp_deinit(&rtsp_streamer);
 #endif
         udp_streamer_deinit(&streamer);
+#ifdef ENABLE_JPEG_PREVIEW
+        jpeg_preview_deinit(&jpeg_preview);
+        preview_frame_store_deinit(&preview_store);
+#endif
+        camera_deinit(&camera);
+        frame_queue_destroy(queue);
+        return -1;
+    }
+
+#ifdef ENABLE_MPP_RTSP
+    app_stats_set_outputs(&app_stats, rtsp_enabled, rtsp_enabled);
+#else
+    app_stats_set_outputs(&app_stats, 0, 0);
+#endif
+
+#ifdef ENABLE_JPEG_PREVIEW
+    {
+        jpeg_preview_snapshot_t preview_snapshot;
+        jpeg_preview_get_stats(&jpeg_preview, &preview_snapshot);
+        app_stats_update_preview(&app_stats, preview_snapshot.enabled,
+                                 preview_snapshot.frames, preview_snapshot.errors,
+                                 preview_snapshot.width, preview_snapshot.height,
+                                 preview_snapshot.age_ms);
+    }
+#endif
+
+#ifdef ENABLE_HTTP_CONTROL
+    /* 7. 启动 HTTP 控制面；未启用 RTSP 时仍可查询状态，但 IDR 接口返回 503。 */
+    http_control_server_t http_server;
+#ifdef ENABLE_MPP_RTSP
+    http_media_control_context_t http_media_context = {
+        .streamer = &rtsp_streamer,
+        .stats = &app_stats,
+    };
+#endif
+    http_control_server_config_t http_cfg = {
+        .port = args.http_port,
+        .stats = &app_stats,
+#ifdef ENABLE_MPP_RTSP
+        .request_idr = rtsp_enabled ? http_request_idr : NULL,
+        .start_recording = rtsp_enabled ? http_start_recording : NULL,
+        .stop_recording = rtsp_enabled ? http_stop_recording : NULL,
+        .restart_stream = rtsp_enabled ? http_restart_stream : NULL,
+        .control_opaque = rtsp_enabled ? &http_media_context : NULL,
+        .clients_snapshot = rtsp_enabled ? http_clients_snapshot : NULL,
+        .disconnect_rtsp_client = rtsp_enabled ? http_disconnect_rtsp_client : NULL,
+#else
+        .request_idr = NULL,
+        .start_recording = NULL,
+        .stop_recording = NULL,
+        .restart_stream = NULL,
+        .control_opaque = NULL,
+        .clients_snapshot = NULL,
+        .disconnect_rtsp_client = NULL,
+#endif
+#ifdef ENABLE_JPEG_PREVIEW
+        .preview = &jpeg_preview,
+#endif
+    };
+    memset(&http_server, 0, sizeof(http_server));
+    http_server.listen_fd = -1;
+    if (http_control_server_start(&http_server, &http_cfg) < 0) {
+        fprintf(stderr, "http_control_server_start failed on port %d\n", args.http_port);
+        app_stats_deinit(&app_stats);
+#ifdef ENABLE_MPP_RTSP
+        mpp_h264_rtsp_deinit(&rtsp_streamer);
+#endif
+        udp_streamer_deinit(&streamer);
+#ifdef ENABLE_JPEG_PREVIEW
+        jpeg_preview_deinit(&jpeg_preview);
+        preview_frame_store_deinit(&preview_store);
+#endif
+        camera_deinit(&camera);
+        frame_queue_destroy(queue);
+        return -1;
+    }
+#endif
+
+    /* 8. 启动摄像头采集线程，之后 frame_queue 会开始收到 video_frame_t。 */
+    /* 所有输出模块准备好之后再启动摄像头，防止启动后帧已经来了但消费者没准备好。 */
+    if (camera_start(&camera) < 0) {
+        fprintf(stderr, "camera_start failed\n");
+#ifdef ENABLE_HTTP_CONTROL
+        http_control_server_stop(&http_server);
+#endif
+        app_stats_deinit(&app_stats);
+#ifdef ENABLE_MPP_RTSP
+        mpp_h264_rtsp_deinit(&rtsp_streamer);
+#endif
+        udp_streamer_deinit(&streamer);
+#ifdef ENABLE_JPEG_PREVIEW
+        jpeg_preview_deinit(&jpeg_preview);
+        preview_frame_store_deinit(&preview_store);
+#endif
         camera_deinit(&camera);
         frame_queue_destroy(queue);
         return -1;
@@ -439,8 +666,9 @@ int main(int argc, char *argv[])
     double last = start;
 
     /*
-     * 7. 主消费循环：
-     *    从 frame_queue 取出一帧，根据运行参数送到 UDP/RTSP，并定期打印统计。
+     * 9. 主消费循环：
+     *    从 frame_queue 取出一帧，送到 UDP/RTSP，刷新 HTTP 可读的统一 stats，
+     *    并定期打印统计日志。
      */
     while (g_running) {
         video_frame_t frame;
@@ -470,6 +698,36 @@ int main(int argc, char *argv[])
         if (rtsp_enabled) {
             mpp_h264_rtsp_send_frame(&rtsp_streamer, &frame);
         }
+#endif
+
+#ifdef ENABLE_JPEG_PREVIEW
+        jpeg_preview_submit(&jpeg_preview, &frame);
+        {
+            jpeg_preview_snapshot_t preview_snapshot;
+            jpeg_preview_get_stats(&jpeg_preview, &preview_snapshot);
+            app_stats_update_preview(&app_stats, preview_snapshot.enabled,
+                                     preview_snapshot.frames, preview_snapshot.errors,
+                                     preview_snapshot.width, preview_snapshot.height,
+                                     preview_snapshot.age_ms);
+        }
+#endif
+
+        /* 一次加锁提交关联字段，避免 /status 读到跨帧拼接的统计值。 */
+        app_stats_update_pipeline(&app_stats, frames, bytes,
+                                  frame_queue_size(queue),
+                                  frame_queue_dropped_count(queue),
+#ifdef ENABLE_MPP_RTSP
+                                  rtsp_enabled ? mpp_h264_rtsp_frames_in(&rtsp_streamer) : 0,
+                                  rtsp_enabled ? mpp_h264_rtsp_packets_out(&rtsp_streamer) : 0,
+                                  rtsp_enabled ? mpp_h264_rtsp_encode_errors(&rtsp_streamer) : 0,
+                                  rtsp_enabled ? mpp_h264_rtsp_rtp_packets_sent(&rtsp_streamer) : 0
+#else
+                                  0, 0, 0, 0
+#endif
+        );
+
+#if defined(ENABLE_HTTP_CONTROL) && defined(ENABLE_MPP_RTSP)
+        if (rtsp_enabled) sync_recording_stats(&http_media_context);
 #endif
 
         /* 每 100 帧打印一次统计，避免每帧刷日志影响性能。 */
@@ -526,16 +784,18 @@ int main(int argc, char *argv[])
             last = t;
         }
 
-        /*
-         * 这里就是后续接编码器的位置。
-         * 现在 demo 只统计帧数，然后释放这一帧。
-         */
+        /* UDP/MPP 和 stats 都已消费完当前帧，释放主线程持有的数据。 */
         video_frame_free(&frame);
     }
 
     fprintf(stderr, "stopping...\n");
 
-    /* 8. 停止采集并唤醒队列消费者，进入统一清理阶段。 */
+#ifdef ENABLE_HTTP_CONTROL
+    /* 先停止 HTTP，确保后续销毁 stats 和编码器时不再有控制线程访问它们。 */
+    http_control_server_stop(&http_server);
+#endif
+
+    /* 10. 停止采集并唤醒队列消费者，进入统一清理阶段。 */
     camera_stop(&camera);
     frame_queue_stop(queue);
 
@@ -549,12 +809,18 @@ int main(int argc, char *argv[])
         video_frame_free(&frame);
     }
 
+#ifdef ENABLE_JPEG_PREVIEW
+    jpeg_preview_deinit(&jpeg_preview);
+    preview_frame_store_deinit(&preview_store);
+#endif
+
     camera_deinit(&camera);
 #ifdef ENABLE_MPP_RTSP
     mpp_h264_rtsp_deinit(&rtsp_streamer);
 #endif
     udp_streamer_deinit(&streamer);
     frame_queue_destroy(queue);
+    app_stats_deinit(&app_stats);
 
     fprintf(stderr, "exit, total frames=%lu, total bytes=%lu\n", frames, bytes);
     return 0;

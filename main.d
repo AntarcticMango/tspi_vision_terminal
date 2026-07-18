@@ -1,5 +1,6 @@
-main.o: main.c camera_capture.h frame_queue.h udp_streamer.h \
- mpp_h264_rtsp.h rtsp_h264_server.h \
+main.o: main.c app_stats.h camera_capture.h frame_queue.h udp_streamer.h \
+ jpeg_preview.h preview_frame_store.h http_control_server.h \
+ rtsp_h264_server.h system_metrics.h mpp_h264_rtsp.h h264_recorder.h \
  /work/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot/usr/include/rockchip/rk_mpi.h \
  /work/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot/usr/include/rockchip/rk_mpi_cmd.h \
  /work/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot/usr/include/rockchip/rk_vdec_cmd.h \
@@ -18,11 +19,17 @@ main.o: main.c camera_capture.h frame_queue.h udp_streamer.h \
  /work/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot/usr/include/rockchip/mpp_buffer.h \
  /work/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot/usr/include/rockchip/mpp_frame.h \
  /work/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot/usr/include/rockchip/mpp_packet.h
+app_stats.h:
 camera_capture.h:
 frame_queue.h:
 udp_streamer.h:
-mpp_h264_rtsp.h:
+jpeg_preview.h:
+preview_frame_store.h:
+http_control_server.h:
 rtsp_h264_server.h:
+system_metrics.h:
+mpp_h264_rtsp.h:
+h264_recorder.h:
 /work/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot/usr/include/rockchip/rk_mpi.h:
 /work/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot/usr/include/rockchip/rk_mpi_cmd.h:
 /work/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot/usr/include/rockchip/rk_vdec_cmd.h:

@@ -30,6 +30,11 @@ typedef struct video_frame {
     /* 当前帧 FourCC 像素格式，例如 V4L2_PIX_FMT_NV12。 */
     uint32_t pixelformat;
 
+    /* V4L2 plane 布局；预览等消费者用它正确处理带 stride 的 NV12。 */
+    unsigned int num_planes;
+    size_t plane_offsets[VIDEO_MAX_PLANES];
+    unsigned int plane_strides[VIDEO_MAX_PLANES];
+
     /* 驱动提供的帧序号，可用于检测丢帧或统计。 */
     uint32_t sequence;
     /* 驱动提供的采集时间戳。 */

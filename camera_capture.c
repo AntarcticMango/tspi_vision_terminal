@@ -153,6 +153,9 @@ static int camera_set_format(camera_context_t *ctx, int width, int height, int f
     ctx->fps = fps;
     ctx->pixelformat = fmt.fmt.pix_mp.pixelformat;
     ctx->num_planes = fmt.fmt.pix_mp.num_planes;
+    for (unsigned int i = 0; i < ctx->num_planes && i < VIDEO_MAX_PLANES; i++) {
+        ctx->plane_strides[i] = fmt.fmt.pix_mp.plane_fmt[i].bytesperline;
+    }
 
     char fourcc[5];
     fourcc_to_string(ctx->pixelformat, fourcc);
@@ -336,10 +339,13 @@ static int copy_v4l2_frame(camera_context_t *ctx,
 
     for (unsigned int p = 0; p < ctx->num_planes; p++) {
         size_t bytesused = planes[p].bytesused;
+        size_t data_offset = planes[p].data_offset;
         if (bytesused == 0) {
             bytesused = ctx->buffers[buf->index].length[p];
+            data_offset = 0;
         }
-        total_size += bytesused;
+        if (data_offset > bytesused) return -1;
+        total_size += bytesused - data_offset;
     }
 
     uint8_t *data = malloc(total_size);
@@ -349,14 +355,20 @@ static int copy_v4l2_frame(camera_context_t *ctx,
     }
 
     size_t offset = 0;
+    size_t plane_offsets[VIDEO_MAX_PLANES] = {0};
     for (unsigned int p = 0; p < ctx->num_planes; p++) {
         size_t bytesused = planes[p].bytesused;
+        size_t data_offset = planes[p].data_offset;
         if (bytesused == 0) {
             bytesused = ctx->buffers[buf->index].length[p];
+            data_offset = 0;
         }
 
-        memcpy(data + offset, ctx->buffers[buf->index].start[p], bytesused);
-        offset += bytesused;
+        plane_offsets[p] = offset;
+        memcpy(data + offset,
+               (const uint8_t *)ctx->buffers[buf->index].start[p] + data_offset,
+               bytesused - data_offset);
+        offset += bytesused - data_offset;
     }
 
     memset(out_frame, 0, sizeof(*out_frame));
@@ -365,6 +377,11 @@ static int copy_v4l2_frame(camera_context_t *ctx,
     out_frame->width = ctx->width;
     out_frame->height = ctx->height;
     out_frame->pixelformat = ctx->pixelformat;
+    out_frame->num_planes = ctx->num_planes;
+    for (unsigned int p = 0; p < ctx->num_planes; p++) {
+        out_frame->plane_offsets[p] = plane_offsets[p];
+        out_frame->plane_strides[p] = ctx->plane_strides[p];
+    }
     out_frame->sequence = buf->sequence;
     out_frame->timestamp = buf->timestamp;
 

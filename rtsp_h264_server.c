@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef MSG_NOSIGNAL
@@ -30,6 +31,13 @@ struct rtsp_h264_packet {
     size_t size;
     struct rtsp_h264_packet *next;
 };
+
+static double monotonic_seconds(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1000000000.0;
+}
 
 /*
  * free_h264_packet
@@ -283,6 +291,14 @@ static void sockaddr_to_ip_string(const struct sockaddr *addr, char *ip, size_t 
             return;
         }
     }
+}
+
+static uint16_t sockaddr_port(const struct sockaddr *addr)
+{
+    if (addr && addr->sa_family == AF_INET) {
+        return ntohs(((const struct sockaddr_in *)addr)->sin_port);
+    }
+    return 0;
 }
 
 /*
@@ -926,7 +942,10 @@ static void reap_inactive_clients(rtsp_h264_server_t *server)
  *   成功时返回可用客户端槽位。
  *   没有空槽时返回 NULL。
  */
-static rtsp_h264_client_t *reserve_client(rtsp_h264_server_t *server, int fd)
+static rtsp_h264_client_t *reserve_client(rtsp_h264_server_t *server,
+                                          int fd,
+                                          const struct sockaddr *peer_addr,
+                                          socklen_t peer_addr_len)
 {
     rtsp_h264_client_t *client = NULL;
 
@@ -939,6 +958,12 @@ static rtsp_h264_client_t *reserve_client(rtsp_h264_server_t *server, int fd)
             client->active = 1;
             client->thread_started = 1;
             client->seq = 1;
+            if (peer_addr && peer_addr_len <= sizeof(client->peer_addr)) {
+                memcpy(&client->peer_addr, peer_addr, peer_addr_len);
+                client->peer_addr_len = peer_addr_len;
+            }
+            client->connected_at_unix = (int64_t)time(NULL);
+            client->connected_monotonic = monotonic_seconds();
             snprintf(client->session_id,
                      sizeof(client->session_id),
                      "%08lu",
@@ -1010,11 +1035,17 @@ static void *rtsp_thread(void *arg)
         }
 
         if (FD_ISSET(server->listen_fd, &rfds)) {
-            int fd = accept(server->listen_fd, NULL, NULL);
+            struct sockaddr_storage peer_addr;
+            socklen_t peer_addr_len = sizeof(peer_addr);
+            memset(&peer_addr, 0, sizeof(peer_addr));
+            int fd = accept(server->listen_fd,
+                            (struct sockaddr *)&peer_addr,
+                            &peer_addr_len);
             if (fd >= 0) {
                 reap_inactive_clients(server);
 
-                rtsp_h264_client_t *client = reserve_client(server, fd);
+                rtsp_h264_client_t *client = reserve_client(
+                    server, fd, (const struct sockaddr *)&peer_addr, peer_addr_len);
                 if (!client) {
                     fprintf(stderr, "rtsp: too many clients, reject new connection\n");
                     close(fd);
@@ -1886,6 +1917,85 @@ int rtsp_h264_server_has_playing_client(rtsp_h264_server_t *server)
     pthread_mutex_unlock(&server->mutex);
 
     return playing;
+}
+
+int rtsp_h264_server_clients_snapshot(rtsp_h264_server_t *server,
+                                      rtsp_h264_clients_snapshot_t *snapshot)
+{
+    double now;
+    if (!server || !snapshot) return -1;
+    memset(snapshot, 0, sizeof(*snapshot));
+    snapshot->capacity = RTSP_H264_MAX_CLIENTS;
+    if (!server->mutex_initialized) return 0;
+
+    now = monotonic_seconds();
+    pthread_mutex_lock(&server->mutex);
+    for (int i = 0; i < RTSP_H264_MAX_CLIENTS; i++) {
+        rtsp_h264_client_t *client = &server->clients[i];
+        rtsp_h264_client_info_t *info;
+        if (!client->active) continue;
+
+        info = &snapshot->clients[snapshot->client_count++];
+        snapshot->active_clients++;
+        if (client->playing && client->rtp_addr_len > 0) {
+            snapshot->playing_clients++;
+            snprintf(info->state, sizeof(info->state), "playing");
+        } else if (client->rtp_addr_len > 0) {
+            snprintf(info->state, sizeof(info->state), "setup");
+        } else {
+            snprintf(info->state, sizeof(info->state), "connected");
+        }
+        sockaddr_to_ip_string((const struct sockaddr *)&client->peer_addr,
+                              info->ip, sizeof(info->ip));
+        info->rtsp_port = sockaddr_port((const struct sockaddr *)&client->peer_addr);
+        info->rtp_port = sockaddr_port((const struct sockaddr *)&client->rtp_addr);
+        snprintf(info->session_id, sizeof(info->session_id), "%s", client->session_id);
+        info->connected_at_unix = client->connected_at_unix;
+        info->connected_seconds = client->connected_monotonic > 0.0
+                                      ? now - client->connected_monotonic
+                                      : 0.0;
+        info->rtp_packets_sent = client->rtp_packets_sent;
+    }
+    pthread_mutex_unlock(&server->mutex);
+    return 0;
+}
+
+int rtsp_h264_server_disconnect_client(rtsp_h264_server_t *server,
+                                       const char *session_id)
+{
+    int fd = -1;
+    int found = 0;
+    char client_ip[RTSP_CLIENT_IP_MAX] = "0.0.0.0";
+
+    if (!server || !session_id || !session_id[0] || !server->mutex_initialized) {
+        return -1;
+    }
+
+    pthread_mutex_lock(&server->mutex);
+    for (int i = 0; i < RTSP_H264_MAX_CLIENTS; i++) {
+        rtsp_h264_client_t *client = &server->clients[i];
+        if (!client->active || strcmp(client->session_id, session_id) != 0) continue;
+
+        sockaddr_to_ip_string((const struct sockaddr *)&client->peer_addr,
+                              client_ip, sizeof(client_ip));
+        client->playing = 0;
+        client->rtp_addr_len = 0;
+        client->active = 0;
+        fd = client->fd;
+        client->fd = -1;
+        found = 1;
+        break;
+    }
+    pthread_mutex_unlock(&server->mutex);
+
+    if (!found) return RTSP_H264_CLIENT_NOT_FOUND;
+    if (fd >= 0) {
+        shutdown(fd, SHUT_RDWR);
+        close(fd);
+    }
+    fprintf(stderr, "rtsp: client disconnected by control, ip=%s session=%s\n",
+            client_ip, session_id);
+    return 0;
 }
 
 /*

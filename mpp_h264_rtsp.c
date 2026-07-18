@@ -46,16 +46,74 @@ static void mpp_h264_rtsp_request_idr_cb(void *opaque)
 {
     mpp_h264_rtsp_t *streamer = (mpp_h264_rtsp_t *)opaque;
 
-    if (!streamer || !streamer->idr_mutex_initialized) {
-        return;
+    if (mpp_h264_rtsp_request_idr(streamer) == 0) {
+        fprintf(stderr, "mpp_h264_rtsp: IDR requested after RTSP PLAY\n");
     }
+}
 
+/*
+ * mpp_h264_rtsp_request_idr
+ * 供 RTSP PLAY 回调和 HTTP 控制线程共用的异步 IDR 请求入口。
+ *
+ * 本函数不直接调用 MPP 编码 API，只在互斥锁保护下设置待处理标志；真正的
+ * reset/IDR 操作由编码主线程在 mpp_h264_rtsp_send_frame 中消费，避免多个线程
+ * 同时操作 MPP 上下文。
+ *
+ * 返回值:
+ *   0  请求已记录，编码线程会在后续帧处理。
+ *  -1  编码器上下文未初始化或正在退出。
+ */
+int mpp_h264_rtsp_request_idr(mpp_h264_rtsp_t *streamer)
+{
+    if (!streamer || !streamer->idr_mutex_initialized) {
+        return -1;
+    }
     pthread_mutex_lock(&streamer->idr_mutex);
     streamer->idr_request_pending = 1;
     streamer->idr_debug_frames_remaining = 60;
     pthread_mutex_unlock(&streamer->idr_mutex);
+    return 0;
+}
 
-    fprintf(stderr, "mpp_h264_rtsp: IDR requested after RTSP PLAY\n");
+int mpp_h264_rtsp_request_restart(mpp_h264_rtsp_t *streamer)
+{
+    if (!streamer || !streamer->idr_mutex_initialized) return -1;
+    pthread_mutex_lock(&streamer->idr_mutex);
+    streamer->restart_request_pending = 1;
+    streamer->idr_request_pending = 1;
+    streamer->idr_debug_frames_remaining = 60;
+    pthread_mutex_unlock(&streamer->idr_mutex);
+    return 0;
+}
+
+static int mpp_h264_rtsp_take_restart_request(mpp_h264_rtsp_t *streamer)
+{
+    int pending;
+    if (!streamer || !streamer->idr_mutex_initialized) return 0;
+    pthread_mutex_lock(&streamer->idr_mutex);
+    pending = streamer->restart_request_pending;
+    streamer->restart_request_pending = 0;
+    pthread_mutex_unlock(&streamer->idr_mutex);
+    return pending;
+}
+
+int mpp_h264_rtsp_record_start(mpp_h264_rtsp_t *streamer)
+{
+    if (!streamer || !streamer->recorder.initialized) return -1;
+    if (h264_recorder_start(&streamer->recorder) < 0) return -1;
+    return mpp_h264_rtsp_request_idr(streamer);
+}
+
+int mpp_h264_rtsp_record_stop(mpp_h264_rtsp_t *streamer)
+{
+    if (!streamer || !streamer->recorder.initialized) return -1;
+    return h264_recorder_stop(&streamer->recorder);
+}
+
+void mpp_h264_rtsp_record_snapshot(mpp_h264_rtsp_t *streamer,
+                                   h264_recorder_snapshot_t *snapshot)
+{
+    h264_recorder_snapshot(streamer ? &streamer->recorder : NULL, snapshot);
 }
 
 /*
@@ -377,7 +435,7 @@ static int reset_encoder_for_idr(mpp_h264_rtsp_t *streamer)
         return -1;
     }
 
-    fprintf(stderr, "mpp_h264_rtsp: encoder reset for RTSP PLAY IDR\n");
+    fprintf(stderr, "mpp_h264_rtsp: encoder reset for a new IDR\n");
     return 0;
 }
 
@@ -500,6 +558,13 @@ int mpp_h264_rtsp_init(mpp_h264_rtsp_t *streamer,
         return -1;
     }
 
+    if (h264_recorder_init(&streamer->recorder,
+                           cfg->record_dir ? cfg->record_dir : "./recordings") < 0) {
+        fprintf(stderr, "mpp_h264_rtsp: cannot initialize recording directory\n");
+        mpp_h264_rtsp_deinit(streamer);
+        return -1;
+    }
+
     fprintf(stderr,
             "mpp_h264_rtsp: %dx%d@%d bitrate=%d stride=%dx%d\n",
             streamer->width,
@@ -566,6 +631,7 @@ static int encode_one_packet(mpp_h264_rtsp_t *streamer)
             debug_h264_packet_nals((const uint8_t *)pos, len);
         }
         rtsp_h264_server_send_h264(&streamer->rtsp_server, pos, len);
+        h264_recorder_push(&streamer->recorder, pos, len);
         streamer->packets_out++;
     }
 
@@ -652,7 +718,8 @@ int mpp_h264_rtsp_send_frame(mpp_h264_rtsp_t *streamer,
         return -1;
     }
 
-    if (!rtsp_h264_server_has_playing_client(&streamer->rtsp_server)) {
+    if (!rtsp_h264_server_has_playing_client(&streamer->rtsp_server) &&
+        !h264_recorder_is_active(&streamer->recorder)) {
         return 0;
     }
 
@@ -660,8 +727,16 @@ int mpp_h264_rtsp_send_frame(mpp_h264_rtsp_t *streamer,
     MppFrame mpp_frame = NULL;
     MPP_RET ret;
 
+    int restarted = mpp_h264_rtsp_take_restart_request(streamer);
+    if (restarted) {
+        reset_encoder_for_idr(streamer);
+        fprintf(stderr, "mpp_h264_rtsp: stream restarted by HTTP control\n");
+    }
+
     if (mpp_h264_rtsp_take_idr_request(streamer)) {
-        if (streamer->packets_out > 0) {
+        if (restarted) {
+            fprintf(stderr, "mpp_h264_rtsp: next frame after restart should be IDR\n");
+        } else if (streamer->packets_out > 0) {
             reset_encoder_for_idr(streamer);
         } else {
             fprintf(stderr, "mpp_h264_rtsp: first encoded frame after PLAY should be IDR\n");
@@ -737,6 +812,7 @@ void mpp_h264_rtsp_deinit(mpp_h264_rtsp_t *streamer)
     }
 
     rtsp_h264_server_deinit(&streamer->rtsp_server);
+    h264_recorder_deinit(&streamer->recorder);
 
     if (streamer->idr_mutex_initialized) {
         pthread_mutex_destroy(&streamer->idr_mutex);
@@ -804,4 +880,18 @@ unsigned long mpp_h264_rtsp_encode_errors(const mpp_h264_rtsp_t *streamer)
 unsigned long mpp_h264_rtsp_rtp_packets_sent(const mpp_h264_rtsp_t *streamer)
 {
     return streamer ? rtsp_h264_server_rtp_packets_sent(&streamer->rtsp_server) : 0;
+}
+
+int mpp_h264_rtsp_clients_snapshot(mpp_h264_rtsp_t *streamer,
+                                   rtsp_h264_clients_snapshot_t *snapshot)
+{
+    if (!streamer) return -1;
+    return rtsp_h264_server_clients_snapshot(&streamer->rtsp_server, snapshot);
+}
+
+int mpp_h264_rtsp_disconnect_client(mpp_h264_rtsp_t *streamer,
+                                    const char *session_id)
+{
+    if (!streamer) return -1;
+    return rtsp_h264_server_disconnect_client(&streamer->rtsp_server, session_id);
 }

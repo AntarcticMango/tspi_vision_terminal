@@ -11,7 +11,8 @@ TARGET := rk_capture_demo
 OBJS := main.o \
         camera_capture.o \
         frame_queue.o \
-        udp_streamer.o
+        udp_streamer.o \
+        app_stats.o
 
 # ==============================
 # 编译模式
@@ -28,6 +29,8 @@ OBJS := main.o \
 # ==============================
 
 DEBUG ?= 0
+ENABLE_HTTP_CONTROL ?= 1
+ENABLE_JPEG_PREVIEW ?= 1
 
 # 预处理参数：宏定义、头文件目录
 CPPFLAGS += --sysroot=$(SYSROOT)
@@ -66,6 +69,20 @@ LDFLAGS += -Wl,-rpath-link,$(SYSROOT)/usr/lib
 
 LDLIBS += -pthread
 
+ifeq ($(ENABLE_HTTP_CONTROL),1)
+CPPFLAGS += -DENABLE_HTTP_CONTROL
+OBJS += http_control_server.o \
+        http_control_page.o \
+        system_metrics.o
+endif
+
+ifeq ($(ENABLE_JPEG_PREVIEW),1)
+CPPFLAGS += -DENABLE_JPEG_PREVIEW
+OBJS += preview_frame_store.o \
+        jpeg_preview.o
+LDLIBS += -ljpeg
+endif
+
 # ==============================
 # Enable MPP + RTSP
 #
@@ -78,7 +95,8 @@ CPPFLAGS += -DENABLE_MPP_RTSP
 CPPFLAGS += -I$(SYSROOT)/usr/include/rockchip
 
 OBJS += mpp_h264_rtsp.o \
-        rtsp_h264_server.o
+        rtsp_h264_server.o \
+        h264_recorder.o
 
 LDLIBS += -lrockchip_mpp
 
@@ -116,6 +134,8 @@ print:
 	@echo "SYSROOT         = $(SYSROOT)"
 	@echo "DEBUG           = $(DEBUG)"
 	@echo "ENABLE_MPP_RTSP = $(ENABLE_MPP_RTSP)"
+	@echo "ENABLE_HTTP_CONTROL = $(ENABLE_HTTP_CONTROL)"
+	@echo "ENABLE_JPEG_PREVIEW = $(ENABLE_JPEG_PREVIEW)"
 	@echo "CPPFLAGS        = $(CPPFLAGS)"
 	@echo "CFLAGS          = $(CFLAGS)"
 	@echo "LDFLAGS         = $(LDFLAGS)"
