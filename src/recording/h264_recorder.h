@@ -75,6 +75,7 @@ typedef struct h264_recorder {
     uint64_t minimum_free_bytes;
     time_t last_space_check;
     int stopped_by_space;
+    int storage_policy_configured;
     uint64_t segment_frames;
     unsigned long segment_sequence;
     fmp4_parameter_sets_t parameter_sets;

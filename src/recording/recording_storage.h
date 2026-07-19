@@ -37,6 +37,9 @@ typedef struct recording_storage_status {
 } recording_storage_status_t;
 
 int recording_storage_sdcard_snapshot(recording_storage_status_t *snapshot);
+/* 查询任意录像目录所在文件系统的容量。目录必须存在。 */
+int recording_storage_path_snapshot(const char *path,
+                                    recording_storage_status_t *snapshot);
 
 /* 安全卸载当前识别到的外置 SD 卡；失败时返回负值并保留 errno。 */
 int recording_storage_eject_sdcard(char *mount_point,

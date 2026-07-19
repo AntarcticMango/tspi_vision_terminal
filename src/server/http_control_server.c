@@ -408,6 +408,7 @@ static void handle_status(http_control_server_t *server, int fd)
     char recording_directory[APP_STATS_PATH_MAX * 2];
     http_storage_status_t storage;
     char escaped_sd_mount_point[APP_STATS_PATH_MAX * 2];
+    char escaped_recording_location[APP_STATS_PATH_MAX * 2];
     int sd_mounted = 0;
     rtsp_h264_clients_snapshot_t clients;
     system_metrics_snapshot_t system;
@@ -421,11 +422,13 @@ static void handle_status(http_control_server_t *server, int fd)
                 sizeof(recording_directory));
     memset(&storage, 0, sizeof(storage));
     if (server->storage_snapshot) {
-        sd_mounted = server->storage_snapshot(server->control_opaque,
-                                              &storage) > 0;
+        (void)server->storage_snapshot(server->control_opaque, &storage);
+        sd_mounted = storage.mounted;
     }
     json_escape(storage.mount_point, escaped_sd_mount_point,
                 sizeof(escaped_sd_mount_point));
+    json_escape(storage.recording_location, escaped_recording_location,
+                sizeof(escaped_recording_location));
     snprintf(body, sizeof(body),
              "{\n"
              "  \"uptime_seconds\": %.3f,\n"
@@ -435,7 +438,7 @@ static void handle_status(http_control_server_t *server, int fd)
              "  \"rtsp\": {\"enabled\": %s, \"active_clients\": %d, \"playing_clients\": %d, \"max_clients\": %d},\n"
              "  \"rtp\": {\"packets_sent\": %lu},\n"
              "  \"system\": {\"cpu_valid\": %s, \"cpu_usage_percent\": %.2f, \"memory_valid\": %s, \"memory_available_bytes\": %llu, \"memory_total_bytes\": %llu, \"network_valid\": %s, \"network_download_bytes_per_second\": %.2f, \"network_upload_bytes_per_second\": %.2f},\n"
-             "  \"storage\": {\"sd_mounted\": %s, \"sd_mount_point\": \"%s\", \"safe_eject_available\": %s, \"total_bytes\": %llu, \"available_bytes\": %llu, \"used_percent\": %.2f, \"full_policy\": \"%s\", \"minimum_free_bytes\": %llu, \"space_warning\": %s, \"stopped_by_space\": %s},\n"
+             "  \"storage\": {\"sd_mounted\": %s, \"sd_mount_point\": \"%s\", \"recording_location\": \"%s\", \"safe_eject_available\": %s, \"total_bytes\": %llu, \"available_bytes\": %llu, \"used_percent\": %.2f, \"full_policy\": \"%s\", \"minimum_free_bytes\": %llu, \"space_warning\": %s, \"stopped_by_space\": %s},\n"
              "  \"recording\": {\"active\": %s, \"waiting_for_idr\": %s, \"bytes\": %lu, \"packets\": %lu, \"dropped\": %lu, \"files\": %lu, \"write_errors\": %lu, \"segment_duration_seconds\": %d, \"format\": \"fragmented_mp4\", \"directory\": \"%s\", \"path\": \"%s\"},\n"
              "  \"preview\": {\"enabled\": %s, \"frames\": %lu, \"errors\": %lu, \"width\": %d, \"height\": %d, \"age_ms\": %ld},\n"
              "  \"control_idr_requests\": %lu,\n"
@@ -455,6 +458,7 @@ static void handle_status(http_control_server_t *server, int fd)
              system.network_download_bytes_per_second,
              system.network_upload_bytes_per_second,
              sd_mounted ? "true" : "false", escaped_sd_mount_point,
+             escaped_recording_location,
              sd_mounted && !s.recording_active ? "true" : "false",
              (unsigned long long)storage.total_bytes,
              (unsigned long long)storage.available_bytes,

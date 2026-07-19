@@ -281,6 +281,7 @@ int h264_recorder_init(h264_recorder_t *recorder,
                        const h264_recorder_config_t *config)
 {
     int contains_idr;
+    struct statvfs fs;
     if (!recorder || !config || !config->directory ||
         !config->directory[0] || strlen(config->directory) > 390 ||
         config->width <= 0 || config->height <= 0 || config->fps <= 0) {
@@ -296,6 +297,10 @@ int h264_recorder_init(h264_recorder_t *recorder,
         ? config->segment_duration_seconds
         : H264_RECORDER_DEFAULT_SEGMENT_SECONDS;
     recorder->full_policy = H264_RECORDER_FULL_STOP;
+    if (statvfs(config->directory, &fs) == 0) {
+        recorder->minimum_free_bytes =
+            ((uint64_t)fs.f_blocks * (uint64_t)fs.f_frsize) / 10U;
+    }
     if (config->codec_extra_data && config->codec_extra_data_size > 0 &&
         fmp4_parameter_sets_update(&recorder->parameter_sets,
                                    config->codec_extra_data,
@@ -325,6 +330,7 @@ int h264_recorder_init(h264_recorder_t *recorder,
 
 int h264_recorder_start(h264_recorder_t *recorder)
 {
+    struct statvfs fs;
     if (!recorder || !recorder->initialized) return -1;
     pthread_mutex_lock(&recorder->mutex);
     if (recorder->active) {
@@ -339,6 +345,12 @@ int h264_recorder_start(h264_recorder_t *recorder)
         access(recorder->directory, W_OK) != 0) {
         pthread_mutex_unlock(&recorder->mutex);
         return -1;
+    }
+    if (!recorder->storage_policy_configured &&
+        statvfs(recorder->directory, &fs) == 0) {
+        /* 默认最多使用文件系统的 90%，给系统和文件收尾预留 10%。 */
+        recorder->minimum_free_bytes =
+            ((uint64_t)fs.f_blocks * (uint64_t)fs.f_frsize) / 10U;
     }
     recorder->active = 1;
     recorder->waiting_for_idr = 1;
@@ -398,8 +410,13 @@ int h264_recorder_set_directory(h264_recorder_t *recorder,
     if (ensure_directory(directory) < 0 || access(directory, W_OK) != 0) {
         result = -1;
     } else {
+        struct statvfs fs;
         snprintf(recorder->directory, sizeof(recorder->directory), "%s",
                  directory);
+        if (!recorder->storage_policy_configured && statvfs(directory, &fs) == 0) {
+            recorder->minimum_free_bytes =
+                ((uint64_t)fs.f_blocks * (uint64_t)fs.f_frsize) / 10U;
+        }
         recorder->current_path[0] = '\0';
         recorder->temporary_path[0] = '\0';
     }
@@ -420,6 +437,7 @@ int h264_recorder_set_storage_policy(h264_recorder_t *recorder,
     pthread_mutex_lock(&recorder->mutex);
     recorder->full_policy = full_policy;
     recorder->minimum_free_bytes = minimum_free_bytes;
+    recorder->storage_policy_configured = 1;
     recorder->last_space_check = 0;
     pthread_mutex_unlock(&recorder->mutex);
     return 0;

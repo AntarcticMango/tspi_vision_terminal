@@ -1,6 +1,7 @@
 #include "recording/recording_storage.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -322,6 +323,36 @@ int recording_storage_sdcard_snapshot(recording_storage_status_t *snapshot)
     snapshot->mounted = 1;
     snapshot->total_bytes = (uint64_t)fs.f_blocks * (uint64_t)fs.f_frsize;
     snapshot->available_bytes = (uint64_t)fs.f_bavail * (uint64_t)fs.f_frsize;
+    return 1;
+}
+
+int recording_storage_path_snapshot(const char *path,
+                                    recording_storage_status_t *snapshot)
+{
+    struct statvfs fs;
+    char existing[RECORDING_STORAGE_PATH_MAX];
+    if (!path || !path[0] || !snapshot) return -1;
+    memset(snapshot, 0, sizeof(*snapshot));
+    if (snprintf(existing, sizeof(existing), "%s", path) >=
+        (int)sizeof(existing)) return -1;
+    while (statvfs(existing, &fs) < 0) {
+        char *slash;
+        if (errno != ENOENT) return -1;
+        slash = strrchr(existing, '/');
+        if (!slash) {
+            snprintf(existing, sizeof(existing), ".");
+        } else if (slash == existing) {
+            existing[1] = '\0';
+        } else {
+            *slash = '\0';
+        }
+        if ((strcmp(existing, ".") == 0 || strcmp(existing, "/") == 0) &&
+            statvfs(existing, &fs) < 0) return -1;
+    }
+    snapshot->mounted = 1;
+    snapshot->total_bytes = (uint64_t)fs.f_blocks * (uint64_t)fs.f_frsize;
+    snapshot->available_bytes = (uint64_t)fs.f_bavail * (uint64_t)fs.f_frsize;
+    snprintf(snapshot->mount_point, sizeof(snapshot->mount_point), "%s", path);
     return 1;
 }
 

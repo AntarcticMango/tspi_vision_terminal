@@ -29,6 +29,7 @@ typedef struct http_storage_status {
     uint64_t minimum_free_bytes;
     int stopped_by_space;
     char mount_point[APP_STATS_PATH_MAX];
+    char recording_location[APP_STATS_PATH_MAX];
 } http_storage_status_t;
 typedef int (*http_storage_snapshot_fn)(void *opaque,
                                         http_storage_status_t *status);

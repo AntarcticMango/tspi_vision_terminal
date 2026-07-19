@@ -186,6 +186,7 @@ static int http_storage_snapshot(void *opaque, http_storage_status_t *status)
 {
     http_media_control_context_t *context = opaque;
     recording_storage_status_t storage;
+    recording_storage_status_t recording_storage;
     h264_recorder_snapshot_t recorder;
     int result = recording_storage_sdcard_snapshot(&storage);
     if (!status) return -1;
@@ -194,12 +195,19 @@ static int http_storage_snapshot(void *opaque, http_storage_status_t *status)
     status->full_policy = recorder.full_policy;
     status->minimum_free_bytes = recorder.minimum_free_bytes;
     status->stopped_by_space = recorder.stopped_by_space;
-    if (result <= 0) return result;
-    status->mounted = storage.mounted;
-    status->total_bytes = storage.total_bytes;
-    status->available_bytes = storage.available_bytes;
-    snprintf(status->mount_point, sizeof(status->mount_point), "%s",
-             storage.mount_point);
+    if (result > 0) {
+        status->mounted = storage.mounted;
+        snprintf(status->mount_point, sizeof(status->mount_point), "%s",
+                 storage.mount_point);
+    }
+    if (recording_storage_path_snapshot(recorder.directory,
+                                        &recording_storage) > 0) {
+        status->total_bytes = recording_storage.total_bytes;
+        status->available_bytes = recording_storage.available_bytes;
+        snprintf(status->recording_location,
+                 sizeof(status->recording_location), "%s",
+                 recorder.directory);
+    }
     return 1;
 }
 
