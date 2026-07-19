@@ -1,0 +1,24 @@
+# Build output
+/build/
+*.o
+*.d
+*.a
+*.so
+*.so.*
+
+# Generated tooling files
+/compile_commands.json
+
+# Local executables and test output
+/rk_capture_demo
+/tests/*_test
+
+# Editor, cache and temporary files
+.cache/
+__pycache__/
+*.py[cod]
+*.swp
+*.swo
+*~
+.clangd/index/
+
