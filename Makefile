@@ -73,7 +73,8 @@ ifeq ($(ENABLE_HTTP_CONTROL),1)
 CPPFLAGS += -DENABLE_HTTP_CONTROL
 OBJS += http_control_server.o \
         http_control_page.o \
-        system_metrics.o
+        system_metrics.o \
+        recording_catalog.o
 endif
 
 ifeq ($(ENABLE_JPEG_PREVIEW),1)
@@ -96,7 +97,9 @@ CPPFLAGS += -I$(SYSROOT)/usr/include/rockchip
 
 OBJS += mpp_h264_rtsp.o \
         rtsp_h264_server.o \
-        h264_recorder.o
+        h264_recorder.o \
+        fmp4_muxer.o \
+        recording_storage.o
 
 LDLIBS += -lrockchip_mpp
 

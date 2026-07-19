@@ -1,34 +1,157 @@
 #include "h264_recorder.h"
 
 #include <assert.h>
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+static uint32_t read_u32(const unsigned char *data)
+{
+    return ((uint32_t)data[0] << 24) | ((uint32_t)data[1] << 16) |
+           ((uint32_t)data[2] << 8) | data[3];
+}
+
+static void verify_fragmented_mp4(const char *path)
+{
+    unsigned char *data;
+    struct stat st;
+    FILE *file;
+    size_t offset = 0;
+    int saw_ftyp = 0;
+    int saw_moov = 0;
+    int saw_moof = 0;
+    int saw_mdat = 0;
+
+    assert(stat(path, &st) == 0);
+    assert(st.st_size > 32);
+    data = malloc((size_t)st.st_size);
+    assert(data != NULL);
+    file = fopen(path, "rb");
+    assert(file != NULL);
+    assert(fread(data, 1, (size_t)st.st_size, file) == (size_t)st.st_size);
+    assert(fclose(file) == 0);
+
+    while (offset + 8 <= (size_t)st.st_size) {
+        uint32_t box_size = read_u32(data + offset);
+        assert(box_size >= 8);
+        assert(offset + box_size <= (size_t)st.st_size);
+        if (memcmp(data + offset + 4, "ftyp", 4) == 0) saw_ftyp = 1;
+        if (memcmp(data + offset + 4, "moov", 4) == 0) saw_moov = 1;
+        if (memcmp(data + offset + 4, "moof", 4) == 0) saw_moof = 1;
+        if (memcmp(data + offset + 4, "mdat", 4) == 0) saw_mdat = 1;
+        offset += box_size;
+    }
+    assert(offset == (size_t)st.st_size);
+    assert(saw_ftyp && saw_moov && saw_moof && saw_mdat);
+    free(data);
+}
+
+static int collect_mp4_files(const char *directory,
+                             char paths[][H264_RECORDER_PATH_MAX], int capacity)
+{
+    DIR *dir = opendir(directory);
+    struct dirent *entry;
+    int count = 0;
+    assert(dir != NULL);
+    while ((entry = readdir(dir)) != NULL) {
+        size_t length = strlen(entry->d_name);
+        assert(strstr(entry->d_name, ".part") == NULL);
+        if (length < 4 || strcmp(entry->d_name + length - 4, ".mp4") != 0) {
+            continue;
+        }
+        assert(count < capacity);
+        snprintf(paths[count], H264_RECORDER_PATH_MAX, "%s/%s", directory,
+                 entry->d_name);
+        count++;
+    }
+    closedir(dir);
+    return count;
+}
+
+static void remove_files(char paths[][H264_RECORDER_PATH_MAX], int count)
+{
+    for (int i = 0; i < count; i++) assert(unlink(paths[i]) == 0);
+}
+
 int main(void)
 {
     char directory[] = "/tmp/h264_recorder_test_XXXXXX";
+    char second_directory[H264_RECORDER_PATH_MAX];
+    char paths[8][H264_RECORDER_PATH_MAX];
     h264_recorder_t recorder;
     h264_recorder_snapshot_t snapshot;
-    const unsigned char packet[] = {0, 0, 0, 1, 0x65, 1, 2, 3};
-    struct stat st;
+    const unsigned char extra[] = {
+        0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1f, 0xac, 0xd9, 0x40,
+        0, 0, 0, 1, 0x68, 0xeb, 0xec, 0xb2, 0x2c,
+    };
+    const unsigned char idr[] = {
+        0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1f, 0xac, 0xd9, 0x40,
+        0, 0, 0, 1, 0x68, 0xeb, 0xec, 0xb2, 0x2c,
+        0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21,
+    };
+    const unsigned char predicted[] = {0, 0, 0, 1, 0x41, 0x9a, 0x20};
+    h264_recorder_config_t config;
+    int file_count;
 
     assert(mkdtemp(directory) != NULL);
-    assert(h264_recorder_init(&recorder, directory) == 0);
+    snprintf(second_directory, sizeof(second_directory), "%s/second", directory);
+    memset(&config, 0, sizeof(config));
+    config.directory = directory;
+    config.width = 640;
+    config.height = 360;
+    config.fps = 2;
+    config.segment_duration_seconds = 2;
+    config.codec_extra_data = extra;
+    config.codec_extra_data_size = sizeof(extra);
+
+    assert(h264_recorder_init(&recorder, &config) == 0);
     assert(h264_recorder_start(&recorder) == 0);
-    assert(h264_recorder_push(&recorder, packet, sizeof(packet)) == 0);
+    h264_recorder_snapshot(&recorder, &snapshot);
+    assert(snapshot.active == 1);
+    assert(snapshot.waiting_for_idr == 1);
+    assert(snapshot.segment_duration_seconds == 2);
+    assert(h264_recorder_set_directory(&recorder, second_directory) ==
+           H264_RECORDER_BUSY);
+
+    /* IDR 前的预测帧不会创建一个不可独立解码的片段。 */
+    assert(h264_recorder_push(&recorder, predicted, sizeof(predicted)) == 0);
+    assert(h264_recorder_push(&recorder, idr, sizeof(idr)) == 0);
+    /* 某些编码器会把 SPS/PPS 作为独立 packet，不能把它当作写盘错误。 */
+    assert(h264_recorder_push(&recorder, extra, sizeof(extra)) == 0);
+    assert(h264_recorder_push(&recorder, predicted, sizeof(predicted)) == 0);
+    assert(h264_recorder_push(&recorder, predicted, sizeof(predicted)) == 0);
+    assert(h264_recorder_push(&recorder, predicted, sizeof(predicted)) == 0);
+    /* 达到2秒后，下一个 IDR 成为新 MP4 片段的首帧。 */
+    assert(h264_recorder_push(&recorder, idr, sizeof(idr)) == 0);
     assert(h264_recorder_stop(&recorder) == 0);
+    assert(h264_recorder_take_idr_request(&recorder) == 0);
+
     h264_recorder_snapshot(&recorder, &snapshot);
     assert(snapshot.active == 0);
-    assert(snapshot.bytes_written == sizeof(packet));
-    assert(snapshot.packets_written == 1);
-    assert(snapshot.files_completed == 1);
-    assert(stat(snapshot.current_path, &st) == 0);
-    assert((size_t)st.st_size == sizeof(packet));
+    assert(strcmp(snapshot.directory, directory) == 0);
+    assert(snapshot.packets_written == 5);
+    assert(snapshot.files_completed == 2);
+    assert(snapshot.write_errors == 0);
+    assert(snapshot.bytes_written > sizeof(idr));
+    file_count = collect_mp4_files(directory, paths, 8);
+    assert(file_count == 2);
+    for (int i = 0; i < file_count; i++) verify_fragmented_mp4(paths[i]);
+    remove_files(paths, file_count);
+
+    assert(h264_recorder_set_directory(&recorder, second_directory) == 0);
+    assert(h264_recorder_start(&recorder) == 0);
+    assert(h264_recorder_push(&recorder, idr, sizeof(idr)) == 0);
+    assert(h264_recorder_stop(&recorder) == 0);
+    file_count = collect_mp4_files(second_directory, paths, 8);
+    assert(file_count == 1);
+    verify_fragmented_mp4(paths[0]);
+    remove_files(paths, file_count);
+
     h264_recorder_deinit(&recorder);
-    assert(unlink(snapshot.current_path) == 0);
+    assert(rmdir(second_directory) == 0);
     assert(rmdir(directory) == 0);
     puts("h264_recorder_test: PASS");
     return 0;

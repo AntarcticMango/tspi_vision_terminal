@@ -95,6 +95,10 @@ void app_stats_update_recording(app_stats_t *stats,
                                 unsigned long packets,
                                 unsigned long dropped,
                                 unsigned long files,
+                                unsigned long write_errors,
+                                int waiting_for_idr,
+                                int segment_duration_seconds,
+                                const char *directory,
                                 const char *path)
 {
     pthread_mutex_lock(&stats->mutex);
@@ -103,6 +107,13 @@ void app_stats_update_recording(app_stats_t *stats,
     stats->values.recording_packets = packets;
     stats->values.recording_dropped = dropped;
     stats->values.recording_files = files;
+    stats->values.recording_write_errors = write_errors;
+    stats->values.recording_waiting_for_idr = waiting_for_idr;
+    stats->values.recording_segment_duration_seconds =
+        segment_duration_seconds;
+    snprintf(stats->values.recording_directory,
+             sizeof(stats->values.recording_directory),
+             "%s", directory ? directory : "");
     snprintf(stats->values.recording_path, sizeof(stats->values.recording_path),
              "%s", path ? path : "");
     pthread_mutex_unlock(&stats->mutex);

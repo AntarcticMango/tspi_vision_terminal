@@ -1,20 +1,31 @@
 #include "http_control_server.h"
 #include "http_control_page.h"
+#include "recording_catalog.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <strings.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
 
 #define HTTP_REQUEST_MAX 4096
 #define HTTP_BODY_MAX 4096
+#define HTTP_MAX_WORKERS 16
 #define HTTP_DISCONNECT_PREFIX "/control/client/disconnect/"
+#define HTTP_RECORD_DIRECTORY_PREFIX "/control/record/directory/"
+#define HTTP_RECORDING_FILE_PREFIX "/recordings/file/"
+#define HTTP_RECORDING_DOWNLOAD_PREFIX "/recordings/download/"
+#define HTTP_RECORDING_DELETE_PREFIX "/control/recordings/delete/"
+#define HTTP_RECORDING_RECOVER_PREFIX "/control/recordings/recover/"
 
 static int valid_session_id(const char *session_id)
 {
@@ -77,6 +88,20 @@ static void send_json(int fd, int code, const char *reason, const char *body)
     send_response(fd, code, reason, "application/json; charset=utf-8", body);
 }
 
+static int append_format(char *buffer, size_t capacity, size_t *used,
+                         const char *format, ...)
+{
+    va_list arguments;
+    int written;
+    if (!buffer || !used || *used >= capacity) return -1;
+    va_start(arguments, format);
+    written = vsnprintf(buffer + *used, capacity - *used, format, arguments);
+    va_end(arguments);
+    if (written < 0 || (size_t)written >= capacity - *used) return -1;
+    *used += (size_t)written;
+    return 0;
+}
+
 static void json_escape(const char *input, char *output, size_t output_size)
 {
     size_t used = 0;
@@ -91,6 +116,296 @@ static void json_escape(const char *input, char *output, size_t output_size)
         }
     }
     output[used] = '\0';
+}
+
+static int has_suffix(const char *value, const char *suffix)
+{
+    size_t value_length = strlen(value);
+    size_t suffix_length = strlen(suffix);
+    return value_length >= suffix_length &&
+           strcmp(value + value_length - suffix_length, suffix) == 0;
+}
+
+static const char *path_basename(const char *path)
+{
+    const char *slash;
+    if (!path) return "";
+    slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+static int is_active_recording_part(const app_stats_snapshot_t *snapshot,
+                                    const char *name)
+{
+    char active_part[RECORDING_CATALOG_NAME_MAX];
+    if (!snapshot->recording_active || !snapshot->recording_path[0]) return 0;
+    snprintf(active_part, sizeof(active_part), "%.154s.part",
+             path_basename(snapshot->recording_path));
+    return strcmp(active_part, name) == 0;
+}
+
+static void handle_recordings(http_control_server_t *server, int fd)
+{
+    app_stats_snapshot_t stats;
+    recording_catalog_snapshot_t catalog;
+    char escaped_directory[APP_STATS_PATH_MAX * 2];
+    char *body;
+    size_t capacity = 196608;
+    size_t used = 0;
+    int failed = 0;
+
+    app_stats_snapshot(server->stats, &stats);
+    if (!stats.recording_directory[0]) {
+        send_json(fd, 200, "OK",
+                  "{\"directory\":\"\",\"files\":[],\"abnormal\":[]}\n");
+        return;
+    }
+    if (recording_catalog_list(stats.recording_directory,
+                               stats.recording_active
+                                   ? stats.recording_path : NULL,
+                               &catalog) < 0) {
+        send_json(fd, 503, "Service Unavailable",
+                  "{\"ok\":false,\"error\":\"storage_unavailable\"}\n");
+        return;
+    }
+    body = malloc(capacity);
+    if (!body) {
+        send_json(fd, 500, "Internal Server Error",
+                  "{\"ok\":false,\"error\":\"out_of_memory\"}\n");
+        return;
+    }
+    json_escape(stats.recording_directory, escaped_directory,
+                sizeof(escaped_directory));
+    failed |= append_format(body, capacity, &used,
+                            "{\"directory\":\"%s\",\"files\":[",
+                            escaped_directory) < 0;
+    for (int i = 0; !failed && i < catalog.file_count; i++) {
+        const recording_catalog_entry_t *entry = &catalog.files[i];
+        failed |= append_format(
+            body, capacity, &used,
+            "%s{\"name\":\"%s\",\"size_bytes\":%llu,"
+            "\"modified_at_unix\":%lld,\"playable\":%s}",
+            i ? "," : "", entry->name,
+            (unsigned long long)entry->size_bytes,
+            (long long)entry->modified_at_unix,
+            entry->playable ? "true" : "false") < 0;
+    }
+    failed |= append_format(body, capacity, &used, "],\"abnormal\":[") < 0;
+    for (int i = 0; !failed && i < catalog.abnormal_count; i++) {
+        const recording_catalog_entry_t *entry = &catalog.abnormal[i];
+        failed |= append_format(
+            body, capacity, &used,
+            "%s{\"name\":\"%s\",\"size_bytes\":%llu,"
+            "\"modified_at_unix\":%lld,\"recoverable\":%s}",
+            i ? "," : "", entry->name,
+            (unsigned long long)entry->size_bytes,
+            (long long)entry->modified_at_unix,
+            entry->recoverable ? "true" : "false") < 0;
+    }
+    failed |= append_format(body, capacity, &used, "]}\n") < 0;
+    if (failed) {
+        send_json(fd, 500, "Internal Server Error",
+                  "{\"ok\":false,\"error\":\"response_too_large\"}\n");
+    } else {
+        send_response_data(fd, 200, "OK",
+                           "application/json; charset=utf-8", body, used);
+    }
+    free(body);
+}
+
+static const char *find_header_value(const char *request, const char *name)
+{
+    const char *line = strstr(request, "\r\n");
+    size_t name_length = strlen(name);
+    if (!line) return NULL;
+    line += 2;
+    while (*line && !(line[0] == '\r' && line[1] == '\n')) {
+        const char *end = strstr(line, "\r\n");
+        if (!end) break;
+        if ((size_t)(end - line) > name_length + 1 &&
+            strncasecmp(line, name, name_length) == 0 &&
+            line[name_length] == ':') {
+            const char *value = line + name_length + 1;
+            while (value < end && (*value == ' ' || *value == '\t')) value++;
+            return value;
+        }
+        line = end + 2;
+    }
+    return NULL;
+}
+
+static int parse_byte_range(const char *request, uint64_t file_size,
+                            uint64_t *start, uint64_t *end)
+{
+    const char *value = find_header_value(request, "Range");
+    char *parse_end;
+    unsigned long long first;
+    unsigned long long last;
+
+    *start = 0;
+    *end = file_size ? file_size - 1 : 0;
+    if (!value) return 0;
+    if (strncmp(value, "bytes=", 6) != 0 || file_size == 0) return -1;
+    value += 6;
+    if (*value == '-') {
+        last = strtoull(value + 1, &parse_end, 10);
+        if (parse_end == value + 1 || last == 0) return -1;
+        *start = last >= file_size ? 0 : file_size - last;
+        return 1;
+    }
+    first = strtoull(value, &parse_end, 10);
+    if (parse_end == value || first >= file_size || *parse_end != '-') return -1;
+    *start = first;
+    value = parse_end + 1;
+    if (!isdigit((unsigned char)*value)) {
+        *end = file_size - 1;
+        return 1;
+    }
+    last = strtoull(value, &parse_end, 10);
+    if (last < first) return -1;
+    *end = last >= file_size ? file_size - 1 : last;
+    return 1;
+}
+
+static void send_file(http_control_server_t *server, int socket_fd,
+                      int file_fd, uint64_t file_size, const char *request,
+                      const char *name, int download, int head_only)
+{
+    char header[1024];
+    char buffer[65536];
+    uint64_t start;
+    uint64_t end;
+    uint64_t remaining;
+    int range = parse_byte_range(request, file_size, &start, &end);
+    int length;
+
+    if (range < 0) {
+        length = snprintf(header, sizeof(header),
+                          "HTTP/1.1 416 Range Not Satisfiable\r\n"
+                          "Content-Range: bytes */%llu\r\n"
+                          "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                          (unsigned long long)file_size);
+        if (length > 0 && (size_t)length < sizeof(header)) {
+            send_all(socket_fd, header, (size_t)length);
+        }
+        return;
+    }
+    remaining = file_size == 0 ? 0 : end - start + 1;
+    /* Content-Range 和 Content-Disposition 单独拼装，保持文件名经过白名单验证。 */
+    if (range) {
+        length = snprintf(
+            header, sizeof(header),
+            "HTTP/1.1 206 Partial Content\r\n"
+            "Content-Type: %s\r\nContent-Length: %llu\r\n"
+            "Accept-Ranges: bytes\r\n"
+            "Content-Range: bytes %llu-%llu/%llu\r\n"
+            "%s%s%s"
+            "Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+            has_suffix(name, ".mp4") ? "video/mp4" : "application/octet-stream",
+            (unsigned long long)remaining,
+            (unsigned long long)start, (unsigned long long)end,
+            (unsigned long long)file_size,
+            download ? "Content-Disposition: attachment; filename=\"" : "",
+            download ? name : "", download ? "\"\r\n" : "");
+    } else {
+        length = snprintf(
+            header, sizeof(header),
+            "HTTP/1.1 200 OK\r\nContent-Type: %s\r\n"
+            "Content-Length: %llu\r\nAccept-Ranges: bytes\r\n"
+            "%s%s%s"
+            "Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+            has_suffix(name, ".mp4") ? "video/mp4" : "application/octet-stream",
+            (unsigned long long)remaining,
+            download ? "Content-Disposition: attachment; filename=\"" : "",
+            download ? name : "", download ? "\"\r\n" : "");
+    }
+    if (length <= 0 || (size_t)length >= sizeof(header) ||
+        send_all(socket_fd, header, (size_t)length) < 0 || head_only) {
+        return;
+    }
+    while (remaining > 0 && atomic_load(&server->running)) {
+        size_t wanted = remaining < sizeof(buffer) ? (size_t)remaining
+                                                    : sizeof(buffer);
+        ssize_t count = pread(file_fd, buffer, wanted, (off_t)start);
+        if (count <= 0 || send_all(socket_fd, buffer, (size_t)count) < 0) break;
+        start += (uint64_t)count;
+        remaining -= (uint64_t)count;
+    }
+}
+
+static void handle_recording_file(http_control_server_t *server, int fd,
+                                  const char *request, const char *method,
+                                  const char *name, int download)
+{
+    app_stats_snapshot_t stats;
+    uint64_t size = 0;
+    int file_fd;
+    int head_only = strcmp(method, "HEAD") == 0;
+
+    if (strcmp(method, "GET") != 0 && !head_only) {
+        send_json(fd, 405, "Method Not Allowed",
+                  "{\"ok\":false,\"error\":\"method_not_allowed\"}\n");
+        return;
+    }
+    if (!download && !has_suffix(name, ".mp4")) {
+        send_json(fd, 415, "Unsupported Media Type",
+                  "{\"ok\":false,\"error\":\"not_playable\"}\n");
+        return;
+    }
+    app_stats_snapshot(server->stats, &stats);
+    if (recording_catalog_open(stats.recording_directory, name, download,
+                               &file_fd, &size) < 0) {
+        send_json(fd, 404, "Not Found",
+                  "{\"ok\":false,\"error\":\"recording_not_found\"}\n");
+        return;
+    }
+    send_file(server, fd, file_fd, size, request, name, download, head_only);
+    close(file_fd);
+}
+
+static void handle_recording_mutation(http_control_server_t *server, int fd,
+                                      const char *method, const char *name,
+                                      int recover)
+{
+    app_stats_snapshot_t stats;
+    char recovered[RECORDING_CATALOG_NAME_MAX];
+    char body[512];
+    int result;
+
+    if (strcmp(method, "POST") != 0) {
+        send_json(fd, 405, "Method Not Allowed",
+                  "{\"ok\":false,\"error\":\"method_not_allowed\"}\n");
+        return;
+    }
+    app_stats_snapshot(server->stats, &stats);
+    if (is_active_recording_part(&stats, name)) {
+        send_json(fd, 409, "Conflict",
+                  "{\"ok\":false,\"error\":\"recording_active\"}\n");
+        return;
+    }
+    if (recover) {
+        result = recording_catalog_recover(stats.recording_directory, name,
+                                           recovered, sizeof(recovered));
+        if (result == 0) {
+            snprintf(body, sizeof(body),
+                     "{\"ok\":true,\"recovered\":\"%.159s\"}\n",
+                     recovered);
+            send_json(fd, 200, "OK", body);
+            return;
+        }
+        send_json(fd, 422, "Unprocessable Content",
+                  "{\"ok\":false,\"error\":\"recovery_failed\"}\n");
+        return;
+    }
+    result = recording_catalog_delete(stats.recording_directory, name);
+    if (result < 0) {
+        send_json(fd, 404, "Not Found",
+                  "{\"ok\":false,\"error\":\"recording_not_found\"}\n");
+        return;
+    }
+    snprintf(body, sizeof(body),
+             "{\"ok\":true,\"deleted\":\"%.159s\"}\n", name);
+    send_json(fd, 200, "OK", body);
 }
 
 static void read_clients_snapshot(http_control_server_t *server,
@@ -108,12 +423,17 @@ static void handle_status(http_control_server_t *server, int fd)
     app_stats_snapshot_t s;
     char body[HTTP_BODY_MAX];
     char recording_path[APP_STATS_PATH_MAX * 2];
+    char recording_directory[APP_STATS_PATH_MAX * 2];
     rtsp_h264_clients_snapshot_t clients;
     system_metrics_snapshot_t system;
     app_stats_snapshot(server->stats, &s);
     read_clients_snapshot(server, &clients);
+    pthread_mutex_lock(&server->system_metrics_mutex);
     system_metrics_sample(&server->system_metrics, &system);
+    pthread_mutex_unlock(&server->system_metrics_mutex);
     json_escape(s.recording_path, recording_path, sizeof(recording_path));
+    json_escape(s.recording_directory, recording_directory,
+                sizeof(recording_directory));
     snprintf(body, sizeof(body),
              "{\n"
              "  \"uptime_seconds\": %.3f,\n"
@@ -123,7 +443,7 @@ static void handle_status(http_control_server_t *server, int fd)
              "  \"rtsp\": {\"enabled\": %s, \"active_clients\": %d, \"playing_clients\": %d, \"max_clients\": %d},\n"
              "  \"rtp\": {\"packets_sent\": %lu},\n"
              "  \"system\": {\"cpu_valid\": %s, \"cpu_usage_percent\": %.2f, \"memory_valid\": %s, \"memory_available_bytes\": %llu, \"memory_total_bytes\": %llu, \"network_valid\": %s, \"network_download_bytes_per_second\": %.2f, \"network_upload_bytes_per_second\": %.2f},\n"
-             "  \"recording\": {\"active\": %s, \"bytes\": %lu, \"packets\": %lu, \"dropped\": %lu, \"files\": %lu, \"path\": \"%s\"},\n"
+             "  \"recording\": {\"active\": %s, \"waiting_for_idr\": %s, \"bytes\": %lu, \"packets\": %lu, \"dropped\": %lu, \"files\": %lu, \"write_errors\": %lu, \"segment_duration_seconds\": %d, \"format\": \"fragmented_mp4\", \"directory\": \"%s\", \"path\": \"%s\"},\n"
              "  \"preview\": {\"enabled\": %s, \"frames\": %lu, \"errors\": %lu, \"width\": %d, \"height\": %d, \"age_ms\": %ld},\n"
              "  \"control_idr_requests\": %lu,\n"
              "  \"control_restart_requests\": %lu\n"
@@ -141,9 +461,14 @@ static void handle_status(http_control_server_t *server, int fd)
              system.network_valid ? "true" : "false",
              system.network_download_bytes_per_second,
              system.network_upload_bytes_per_second,
-             s.recording_active ? "true" : "false", s.recording_bytes,
+             s.recording_active ? "true" : "false",
+             s.recording_waiting_for_idr ? "true" : "false",
+             s.recording_bytes,
              s.recording_packets, s.recording_dropped, s.recording_files,
-             recording_path, s.preview_enabled ? "true" : "false",
+             s.recording_write_errors,
+             s.recording_segment_duration_seconds,
+             recording_directory, recording_path,
+             s.preview_enabled ? "true" : "false",
              s.preview_frames, s.preview_errors, s.preview_width,
              s.preview_height, s.preview_age_ms,
              s.control_idr_requests, s.control_restart_requests);
@@ -192,8 +517,8 @@ static void handle_clients(http_control_server_t *server, int fd)
 /*
  * 处理单个短连接请求。
  * 当前只解析请求行中的 method/path，不处理请求体和持久连接，适合设备侧小型
- * 控制面；支持控制台首页、GET /status、GET /clients、GET /snapshot.jpg、控制命令、
- * 404、405 和基础 400 响应。
+ * 控制面；支持控制台首页、状态/客户端/录像目录查询、MP4 Range 传输、快照和
+ * 控制命令，以及基础 400、404、405 响应。
  */
 static void handle_client(http_control_server_t *server, int fd)
 {
@@ -237,6 +562,46 @@ static void handle_client(http_control_server_t *server, int fd)
         } else {
             handle_clients(server, fd);
         }
+        return;
+    }
+
+    if (strcmp(path, "/recordings") == 0) {
+        if (strcmp(method, "GET") != 0) {
+            send_json(fd, 405, "Method Not Allowed",
+                      "{\"ok\":false,\"error\":\"method_not_allowed\"}\n");
+        } else {
+            handle_recordings(server, fd);
+        }
+        return;
+    }
+
+    if (strncmp(path, HTTP_RECORDING_FILE_PREFIX,
+                strlen(HTTP_RECORDING_FILE_PREFIX)) == 0) {
+        handle_recording_file(server, fd, request, method,
+                              path + strlen(HTTP_RECORDING_FILE_PREFIX), 0);
+        return;
+    }
+
+    if (strncmp(path, HTTP_RECORDING_DOWNLOAD_PREFIX,
+                strlen(HTTP_RECORDING_DOWNLOAD_PREFIX)) == 0) {
+        handle_recording_file(server, fd, request, method,
+                              path + strlen(HTTP_RECORDING_DOWNLOAD_PREFIX), 1);
+        return;
+    }
+
+    if (strncmp(path, HTTP_RECORDING_DELETE_PREFIX,
+                strlen(HTTP_RECORDING_DELETE_PREFIX)) == 0) {
+        handle_recording_mutation(
+            server, fd, method,
+            path + strlen(HTTP_RECORDING_DELETE_PREFIX), 0);
+        return;
+    }
+
+    if (strncmp(path, HTTP_RECORDING_RECOVER_PREFIX,
+                strlen(HTTP_RECORDING_RECOVER_PREFIX)) == 0) {
+        handle_recording_mutation(
+            server, fd, method,
+            path + strlen(HTTP_RECORDING_RECOVER_PREFIX), 1);
         return;
     }
 
@@ -289,7 +654,8 @@ static void handle_client(http_control_server_t *server, int fd)
         http_control_command_fn command = starting ? server->start_recording : server->stop_recording;
         app_stats_snapshot_t s;
         char escaped_path[APP_STATS_PATH_MAX * 2];
-        char body[1400];
+        char escaped_directory[APP_STATS_PATH_MAX * 2];
+        char body[2200];
         if (strcmp(method, "POST") != 0) {
             send_json(fd, 405, "Method Not Allowed", "{\"ok\":false,\"error\":\"method_not_allowed\"}\n");
             return;
@@ -300,9 +666,55 @@ static void handle_client(http_control_server_t *server, int fd)
         }
         app_stats_snapshot(server->stats, &s);
         json_escape(s.recording_path, escaped_path, sizeof(escaped_path));
+        json_escape(s.recording_directory, escaped_directory,
+                    sizeof(escaped_directory));
         snprintf(body, sizeof(body),
-                 "{\"ok\":true,\"recording\":%s,\"path\":\"%s\"}\n",
-                 s.recording_active ? "true" : "false", escaped_path);
+                 "{\"ok\":true,\"recording\":%s,\"directory\":\"%s\",\"path\":\"%s\"}\n",
+                 s.recording_active ? "true" : "false",
+                 escaped_directory, escaped_path);
+        send_json(fd, 200, "OK", body);
+        return;
+    }
+
+    if (strncmp(path, HTTP_RECORD_DIRECTORY_PREFIX,
+                strlen(HTTP_RECORD_DIRECTORY_PREFIX)) == 0) {
+        const char *target_id = path + strlen(HTTP_RECORD_DIRECTORY_PREFIX);
+        app_stats_snapshot_t s;
+        char escaped_directory[APP_STATS_PATH_MAX * 2];
+        char body[1600];
+        int result;
+
+        if (strcmp(method, "POST") != 0) {
+            send_json(fd, 405, "Method Not Allowed", "{\"ok\":false,\"error\":\"method_not_allowed\"}\n");
+            return;
+        }
+        if (!valid_session_id(target_id)) {
+            send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_storage_target\"}\n");
+            return;
+        }
+        if (!server->set_record_directory) {
+            send_json(fd, 503, "Service Unavailable", "{\"ok\":false,\"error\":\"recording_unavailable\"}\n");
+            return;
+        }
+        result = server->set_record_directory(server->control_opaque, target_id);
+        if (result == HTTP_RECORD_DIRECTORY_BUSY) {
+            send_json(fd, 409, "Conflict", "{\"ok\":false,\"error\":\"recording_active\"}\n");
+            return;
+        }
+        if (result == HTTP_RECORD_DIRECTORY_UNKNOWN) {
+            send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"unknown_storage_target\"}\n");
+            return;
+        }
+        if (result == HTTP_RECORD_DIRECTORY_UNAVAILABLE || result < 0) {
+            send_json(fd, 503, "Service Unavailable", "{\"ok\":false,\"error\":\"storage_unavailable\"}\n");
+            return;
+        }
+        app_stats_snapshot(server->stats, &s);
+        json_escape(s.recording_directory, escaped_directory,
+                    sizeof(escaped_directory));
+        snprintf(body, sizeof(body),
+                 "{\"ok\":true,\"target\":\"%.31s\",\"directory\":\"%s\"}\n",
+                 target_id, escaped_directory);
         send_json(fd, 200, "OK", body);
         return;
     }
@@ -354,7 +766,7 @@ static void handle_client(http_control_server_t *server, int fd)
         }
         fprintf(stderr, "http_control: disconnected RTSP client session=%s\n", session_id);
         snprintf(body, sizeof(body),
-                 "{\"ok\":true,\"disconnected\":true,\"session\":\"%s\"}\n",
+                 "{\"ok\":true,\"disconnected\":true,\"session\":\"%.31s\"}\n",
                  session_id);
         send_json(fd, 200, "OK", body);
         return;
@@ -363,9 +775,36 @@ static void handle_client(http_control_server_t *server, int fd)
     send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"not_found\"}\n");
 }
 
+typedef struct http_client_task {
+    http_control_server_t *server;
+    int fd;
+} http_client_task_t;
+
+static void worker_finished(http_control_server_t *server)
+{
+    pthread_mutex_lock(&server->workers_mutex);
+    server->active_workers--;
+    if (server->active_workers == 0) {
+        pthread_cond_broadcast(&server->workers_drained);
+    }
+    pthread_mutex_unlock(&server->workers_mutex);
+}
+
+static void *client_worker(void *opaque)
+{
+    http_client_task_t *task = opaque;
+    http_control_server_t *server = task->server;
+    int fd = task->fd;
+    free(task);
+    handle_client(server, fd);
+    close(fd);
+    worker_finished(server);
+    return NULL;
+}
+
 /*
- * 后台服务线程：串行 accept 和处理短连接。
- * 客户端 socket 设置收发超时，避免半连接长期阻塞程序的优雅退出。
+ * 后台服务线程只负责 accept；每个连接交给独立短生命周期线程，避免大 MP4 下载
+ * 阻塞 /status 和控制请求。客户端 socket 设置超时，退出时会等待工作线程收尾。
  */
 static void *server_thread(void *opaque)
 {
@@ -382,10 +821,51 @@ static void *server_thread(void *opaque)
             setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
             setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
         }
-        handle_client(server, fd);
-        close(fd);
+        {
+            http_client_task_t *task = malloc(sizeof(*task));
+            pthread_t worker;
+            if (!task) {
+                handle_client(server, fd);
+                close(fd);
+                continue;
+            }
+            task->server = server;
+            task->fd = fd;
+            pthread_mutex_lock(&server->workers_mutex);
+            if (server->active_workers >= HTTP_MAX_WORKERS) {
+                pthread_mutex_unlock(&server->workers_mutex);
+                free(task);
+                send_json(fd, 503, "Service Unavailable",
+                          "{\"ok\":false,\"error\":\"server_busy\"}\n");
+                close(fd);
+                continue;
+            }
+            server->active_workers++;
+            pthread_mutex_unlock(&server->workers_mutex);
+            if (pthread_create(&worker, NULL, client_worker, task) != 0) {
+                worker_finished(server);
+                free(task);
+                handle_client(server, fd);
+                close(fd);
+            } else {
+                pthread_detach(worker);
+            }
+        }
     }
     return NULL;
+}
+
+static void destroy_server_sync(http_control_server_t *server)
+{
+    if (server->system_metrics_mutex_initialized) {
+        pthread_mutex_destroy(&server->system_metrics_mutex);
+        server->system_metrics_mutex_initialized = 0;
+    }
+    if (server->workers_sync_initialized) {
+        pthread_cond_destroy(&server->workers_drained);
+        pthread_mutex_destroy(&server->workers_mutex);
+        server->workers_sync_initialized = 0;
+    }
 }
 
 /*
@@ -399,8 +879,22 @@ int http_control_server_start(http_control_server_t *server,
     int reuse = 1;
     if (!server || !cfg || !cfg->stats || cfg->port <= 0 || cfg->port > 65535) return -1;
     memset(server, 0, sizeof(*server));
+    if (pthread_mutex_init(&server->workers_mutex, NULL) != 0) return -1;
+    if (pthread_cond_init(&server->workers_drained, NULL) != 0) {
+        pthread_mutex_destroy(&server->workers_mutex);
+        return -1;
+    }
+    server->workers_sync_initialized = 1;
+    if (pthread_mutex_init(&server->system_metrics_mutex, NULL) != 0) {
+        destroy_server_sync(server);
+        return -1;
+    }
+    server->system_metrics_mutex_initialized = 1;
     server->listen_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (server->listen_fd < 0) return -1;
+    if (server->listen_fd < 0) {
+        destroy_server_sync(server);
+        return -1;
+    }
     setsockopt(server->listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
@@ -410,6 +904,7 @@ int http_control_server_start(http_control_server_t *server,
         listen(server->listen_fd, 8) < 0) {
         close(server->listen_fd);
         server->listen_fd = -1;
+        destroy_server_sync(server);
         return -1;
     }
     server->port = cfg->port;
@@ -417,6 +912,7 @@ int http_control_server_start(http_control_server_t *server,
     server->request_idr = cfg->request_idr;
     server->start_recording = cfg->start_recording;
     server->stop_recording = cfg->stop_recording;
+    server->set_record_directory = cfg->set_record_directory;
     server->restart_stream = cfg->restart_stream;
     server->control_opaque = cfg->control_opaque;
     server->clients_snapshot = cfg->clients_snapshot;
@@ -435,6 +931,7 @@ int http_control_server_start(http_control_server_t *server,
         close(server->listen_fd);
         server->listen_fd = -1;
         atomic_store(&server->running, 0);
+        destroy_server_sync(server);
         return -1;
     }
     fprintf(stderr, "http_control: listening on 0.0.0.0:%d\n", server->port);
@@ -453,5 +950,11 @@ void http_control_server_stop(http_control_server_t *server)
     close(server->listen_fd);
     server->listen_fd = -1;
     pthread_join(server->thread, NULL);
+    pthread_mutex_lock(&server->workers_mutex);
+    while (server->active_workers > 0) {
+        pthread_cond_wait(&server->workers_drained, &server->workers_mutex);
+    }
+    pthread_mutex_unlock(&server->workers_mutex);
+    destroy_server_sync(server);
     fprintf(stderr, "http_control: stopped\n");
 }

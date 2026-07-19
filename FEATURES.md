@@ -17,7 +17,7 @@
 | MPP H.264 编码 | 可选实现 | 将 NV12 输入送入 Rockchip MPP 编码为 H.264 |
 | RTSP 推流 | 可选实现 | 内置轻量 RTSP server，发送 H.264 over RTP，跟踪在线与播放客户端 |
 | Web 状态与控制 | 已实现 | 浏览器控制台、`GET /status` 查询 JSON、CPU/内存/网络监控和推流控制 |
-| H.264 录像 | 已实现 | 独立写盘线程、有界队列、开始/停止控制和临时文件安全落盘 |
+| 分段 MP4 录像 | 已实现 | fragmented MP4、10分钟分段、SD 卡优先、网页播放/下载/删除和异常恢复 |
 | JPEG 网页预览 | 已实现 | 最新帧覆盖、独立 JPEG 线程、`GET /snapshot.jpg` 和浏览器定时刷新 |
 | 优雅退出 | 已实现 | 支持 `SIGINT` / `SIGTERM`，退出时释放采集、队列和推流资源 |
 
@@ -37,6 +37,9 @@
 ├── http_control_page.c/.h
 ├── system_metrics.c/.h
 ├── h264_recorder.c/.h
+├── fmp4_muxer.c/.h
+├── recording_storage.c/.h
+├── recording_catalog.c/.h
 ├── preview_frame_store.c/.h
 ├── jpeg_preview.c/.h
 ├── compile_commands.json
@@ -54,7 +57,10 @@
 - `http_control_server.*`：轻量 HTTP server，提供状态查询和 IDR 控制接口。
 - `http_control_page.*`：编译进程序的离线 Web 控制台，不需要额外部署网页文件。
 - `system_metrics.*`：读取 `/proc/stat` 和 `/proc/meminfo`，提供 CPU 与内存资源快照。
-- `h264_recorder.*`：异步保存编码后的裸 H.264 packet，避免磁盘写入阻塞媒体线程。
+- `h264_recorder.*`：异步接收编码 packet，在 IDR 边界生成和切换 fragmented MP4 片段。
+- `fmp4_muxer.*`：将 Annex-B H.264 转为 AVC length-prefix sample，写入 `ftyp/moov` 和逐帧 `moof/mdat`。
+- `recording_storage.*`：识别受控录像位置，并验证 SD 卡或 userdata 仍处于可写挂载状态。
+- `recording_catalog.*`：安全扫描录像目录，提供文件打开、删除和异常 MP4 截断恢复。
 - `preview_frame_store.*`：容量为 1 的最新帧存储，预览来不及处理时覆盖旧帧。
 - `jpeg_preview.*`：限频取得 NV12 帧，缩放并通过 libjpeg 生成浏览器快照。
 - `main.c`：参数解析、模块初始化、主消费循环、统计和退出清理。
@@ -202,13 +208,21 @@ curl http://<board-ip>:8080/snapshot.jpg --output snapshot.jpg
 curl -X POST http://<board-ip>:8080/control/idr
 curl -X POST http://<board-ip>:8080/control/record/start
 curl -X POST http://<board-ip>:8080/control/record/stop
+# 切换录像目录：auto、sdcard、userdata、local 四选一
+curl -X POST http://<board-ip>:8080/control/record/directory/sdcard
+curl http://<board-ip>:8080/recordings
+# 播放接口支持 HTTP Range；下载接口增加 attachment 响应头
+curl http://<board-ip>:8080/recordings/download/record_xxx.mp4 --output record_xxx.mp4
+curl -X POST http://<board-ip>:8080/control/recordings/delete/record_xxx.mp4
+# 仅 fragmented MP4 临时文件支持恢复
+curl -X POST http://<board-ip>:8080/control/recordings/recover/record_xxx.mp4.part
 curl -X POST http://<board-ip>:8080/control/stream/restart
 # Session 从 GET /clients 返回值中选择
 curl -X POST http://<board-ip>:8080/control/client/disconnect/00000001
 ```
 
 Web 控制台每秒刷新 CPU、内存、采集、队列、编码、RTSP、RTP 和录像状态，并提供“请求 IDR”、
-“开始录像”、“停止录像”和“重启推流”按钮。
+“开始录像”、“停止录像”、“切换保存目录”和“重启推流”控件。
 页面与 API 由同一个 HTTP server 提供，不依赖外部 CDN 或静态文件，也没有跨域配置要求。
 
 `/status` 的 `rtsp` 对象包含活动连接数、正在播放数和最大客户端数。`GET /clients`
@@ -235,22 +249,51 @@ JPEG，不参与颜色转换或编码；第一张快照尚未生成时接口返�
 `/status` 的 `preview` 对象包含启用状态、累计预览帧、错误数、输出尺寸和快照年龄。预览帧
 存储容量为 1，新帧会覆盖未处理旧帧，避免预览延迟持续增长。
 
-录像保存为裸 H.264 文件，默认目录是程序工作目录下的 `./recordings`。录像过程中先写入
-`.h264.part` 临时文件，停止成功后重命名为 `.h264`。开始录像会请求新的 IDR；录像写盘使用
-独立线程和 64 packet 有界队列，不会直接阻塞编码线程。可通过以下参数修改目录：
+录像保存为 fragmented MP4 文件。未传 `--record-dir` 时，程序启动会按以下顺序自动选择第一个已挂载、
+可写的位置：
+
+1. 外置 SD 卡 `/media/sdcard0/recordings`；
+2. 板载数据分区 `/userdata/recordings`；
+3. 程序工作目录 `./recordings`。
+
+根据示例挂载信息，`/dev/mmcblk1p1` 挂载在 `/media/sdcard0`，因此它会被识别为外置 SD 卡；
+`/dev/mmcblk0p7` 是根文件系统，不会误判为外置卡。网页录像卡片中的下拉框可在“自动选择”、
+“SD 卡”、“用户数据”和“程序目录”之间切换。录像期间禁止切换，需先停止录像。
+
+开始录像后会先请求 IDR，录像器只在收到包含 SPS/PPS 的 IDR 后创建第一个文件。SPS/PPS 写入
+MP4 的 `avcC`，IDR 作为首个媒体 sample，从而保证每个文件都有独立解码入口。录像过程中先写
+`.mp4.part`；每个 H.264 access unit 被写为独立的 `moof+mdat` fragment，正常完成后原子重命名
+为 `.mp4`。录像线程在每个 IDR 边界执行数据同步，并在创建或重命名文件后同步目录项；突然拔卡时
+通常只会损失最后一个尚未完整落盘的短 GOP，异常文件可从最后一个完整 fragment 恢复。
+
+每个片段目标时长为 600 秒。达到10分钟后录像器请求新的 IDR，并在该 IDR 到达时完成旧文件、
+创建新文件，因此实际时长可能比10分钟多一个很短的 GOP 等待时间。录像写盘使用独立线程和
+64 packet 有界队列，不会直接阻塞编码线程。需要使用其他自定义位置时，仍可通过启动参数显式
+指定，该参数优先于自动选择：
 
 ```bash
 --record-dir /data/recordings
 ```
 
 录像器会创建最后一级目录；如果使用 `/data/recordings`，请确保其父目录 `/data` 已存在且进程
-拥有写权限。目录不可写时不影响 RTSP 启动，但“开始录像”会返回失败。
+拥有写权限。对 SD 卡和 `/userdata`，每次开始录像前都会重新检查挂载点和读写属性；SD 卡被拔出或
+以只读方式重新挂载时会拒绝开始，避免把文件误写到根文件系统中同名的空挂载目录。网页只开放
+上述受控目标，不接受任意服务器路径；当前 HTTP 控制面没有鉴权，这样可以降低任意路径写入风险。
+没有任何可写录像位置时，RTSP 推流仍会正常启动，开始录像请求则会失败。
 
-播放已完成的裸 H.264 文件：
+播放已完成的 MP4 文件：
 
 ```bash
-ffplay /data/recordings/record_YYYYMMDD_HHMMSS_mmm.h264
+ffplay /media/sdcard0/recordings/record_YYYYMMDD_HHMMSS_mmm_seq.mp4
 ```
+
+网页“录像文件”表格只把 `.mp4` 和旧版 `.h264` 放入完整文件区；MP4 可直接在内嵌播放器中播放，
+所有完整文件均可下载或删除。`.part` 只显示在“异常录像恢复”区域，当前仍在写入的临时文件会被
+排除。异常 `.mp4.part` 的恢复操作会找到最后一个完整 `moof+mdat`、截断尾部残片，再原子改名
+为 `.mp4`。旧版 `.h264.part` 不具备 MP4 fragment 边界，只提供下载和删除。
+
+播放和下载支持 HTTP `Range`，并由独立 HTTP 工作线程处理，不会因为传输大录像文件而串行堵塞
+状态查询和普通控制请求。
 
 “重启推流”会由媒体线程重置 MPP 编码器并产生新的 IDR，同时保留 RTSP 监听 socket 和当前
 客户端连接；它不是重启整个进程。
@@ -310,7 +353,7 @@ ffplay rtsp://<board-ip>:8554/live
 | `--rtsp-path <path>` | RTSP 路径，默认 `live` |
 | `--rtsp-bitrate <bps>` | H.264 目标码率，默认 `4000000` |
 | `--http-port <port>` | HTTP 控制面监听端口，默认 `8080` |
-| `--record-dir <directory>` | 裸 H.264 录像目录，默认 `./recordings` |
+| `--record-dir <directory>` | 分段 MP4 录像目录；未指定时自动按 SD 卡、userdata、本地顺序选择 |
 
 兼容旧版 UDP 位置参数：
 
@@ -427,7 +470,7 @@ RTSP 运行统计：
 - RTSP server 是轻量级实现，适合局域网调试、预览和功能验证。
 - 当前 RTSP server 不支持鉴权，不支持 RTP over RTSP TCP interleaved。
 - MPP H.264 + RTSP 需要 Rockchip MPP SDK；没有 `rk_mpi.h`、`librockchip_mpp` 时只能构建默认功能。
-- 项目当前没有集成音频、OSD、录像、码率自适应或丢包恢复机制。
+- 项目当前没有集成音频、OSD、长期录像数据库索引、码率自适应或网络丢包恢复机制。
 
 ## 验证建议
 

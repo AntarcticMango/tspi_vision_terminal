@@ -28,6 +28,10 @@ typedef struct app_stats_snapshot {
     unsigned long recording_packets;
     unsigned long recording_dropped;
     unsigned long recording_files;
+    unsigned long recording_write_errors;
+    int recording_waiting_for_idr;
+    int recording_segment_duration_seconds;
+    char recording_directory[APP_STATS_PATH_MAX];
     char recording_path[APP_STATS_PATH_MAX];
     int preview_enabled;
     unsigned long preview_frames;
@@ -68,13 +72,17 @@ void app_stats_update_pipeline(app_stats_t *stats,
 unsigned long app_stats_record_idr_request(app_stats_t *stats);
 /* 记录一次已接受的重启推流请求，并返回累计值。 */
 unsigned long app_stats_record_restart_request(app_stats_t *stats);
-/* 更新异步录像线程的状态和累计计数。 */
+/* 更新分段 MP4 录像线程的状态、片段配置和累计计数。 */
 void app_stats_update_recording(app_stats_t *stats,
                                 int active,
                                 unsigned long bytes,
                                 unsigned long packets,
                                 unsigned long dropped,
                                 unsigned long files,
+                                unsigned long write_errors,
+                                int waiting_for_idr,
+                                int segment_duration_seconds,
+                                const char *directory,
                                 const char *path);
 /* 更新 JPEG 预览状态；快照时 age_ms 会继续随单调时钟增长。 */
 void app_stats_update_preview(app_stats_t *stats,

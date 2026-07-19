@@ -4,6 +4,7 @@
 #include <arpa/inet.h>
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -13,8 +14,18 @@ static int start_requests;
 static int stop_requests;
 static int restart_requests;
 static int disconnect_requests;
+static int directory_requests;
 static char disconnected_session[32];
 static app_stats_t *test_stats;
+static const char *test_record_directory = "/tmp";
+
+static void create_file(const char *path, const char *data)
+{
+    FILE *file = fopen(path, "wb");
+    assert(file != NULL);
+    assert(fwrite(data, 1, strlen(data), file) == strlen(data));
+    assert(fclose(file) == 0);
+}
 
 static int clients_snapshot(void *opaque,
                             rtsp_h264_clients_snapshot_t *snapshot)
@@ -60,7 +71,8 @@ static int start_recording(void *opaque)
 {
     (void)opaque;
     start_requests++;
-    app_stats_update_recording(test_stats, 1, 0, 0, 0, 0, "/tmp/test.h264");
+    app_stats_update_recording(test_stats, 1, 0, 0, 0, 0, 0, 1, 600,
+                               test_record_directory, "/tmp/test.mp4");
     return 0;
 }
 
@@ -68,7 +80,8 @@ static int stop_recording(void *opaque)
 {
     (void)opaque;
     stop_requests++;
-    app_stats_update_recording(test_stats, 0, 1234, 2, 0, 1, "/tmp/test.h264");
+    app_stats_update_recording(test_stats, 0, 1234, 2, 0, 1, 0, 0, 600,
+                               test_record_directory, "/tmp/test.mp4");
     return 0;
 }
 
@@ -87,6 +100,27 @@ static int disconnect_rtsp_client(void *opaque, const char *session_id)
     return strcmp(session_id, "00000001") == 0
                ? 0
                : RTSP_H264_CLIENT_NOT_FOUND;
+}
+
+static int set_record_directory(void *opaque, const char *target_id)
+{
+    app_stats_snapshot_t snapshot;
+    (void)opaque;
+    directory_requests++;
+    if (strcmp(target_id, "busy") == 0) return HTTP_RECORD_DIRECTORY_BUSY;
+    if (strcmp(target_id, "missing") == 0) return HTTP_RECORD_DIRECTORY_UNAVAILABLE;
+    if (strcmp(target_id, "local") != 0) return HTTP_RECORD_DIRECTORY_UNKNOWN;
+
+    test_record_directory = "./recordings";
+    app_stats_snapshot(test_stats, &snapshot);
+    app_stats_update_recording(test_stats, snapshot.recording_active,
+                               snapshot.recording_bytes, snapshot.recording_packets,
+                               snapshot.recording_dropped, snapshot.recording_files,
+                               snapshot.recording_write_errors,
+                               snapshot.recording_waiting_for_idr,
+                               snapshot.recording_segment_duration_seconds,
+                               test_record_directory, snapshot.recording_path);
+    return 0;
 }
 
 static void request(int port, const char *request_text, const char *expected)
@@ -114,6 +148,9 @@ static void request(int port, const char *request_text, const char *expected)
 
 int main(void)
 {
+    char recordings_directory[] = "/tmp/http_recordings_test_XXXXXX";
+    char mp4_path[512];
+    char part_path[512];
     app_stats_t stats;
     http_control_server_t server;
     http_control_server_config_t cfg = {
@@ -122,11 +159,20 @@ int main(void)
         .request_idr = request_idr,
         .start_recording = start_recording,
         .stop_recording = stop_recording,
+        .set_record_directory = set_record_directory,
         .restart_stream = restart_stream,
         .control_opaque = NULL,
         .clients_snapshot = clients_snapshot,
         .disconnect_rtsp_client = disconnect_rtsp_client,
     };
+    assert(mkdtemp(recordings_directory) != NULL);
+    snprintf(mp4_path, sizeof(mp4_path), "%s/record_unit.mp4",
+             recordings_directory);
+    snprintf(part_path, sizeof(part_path), "%s/record_legacy.h264.part",
+             recordings_directory);
+    create_file(mp4_path, "0123456789");
+    create_file(part_path, "legacy");
+
     assert(app_stats_init(&stats) == 0);
     test_stats = &stats;
     app_stats_set_outputs(&stats, 1, 1);
@@ -140,6 +186,32 @@ int main(void)
     request(18080, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"memory_valid\": true");
     request(18080, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"network_download_bytes_per_second\":");
     request(18080, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"network_upload_bytes_per_second\":");
+    request(18080, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"format\": \"fragmented_mp4\"");
+    request(18080, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"segment_duration_seconds\": 0");
+    request(18080, "POST /control/record/directory/local HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", "\"directory\":\"./recordings\"");
+    request(18080, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"directory\": \"./recordings\"");
+    request(18080, "POST /control/record/directory/busy HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", "409 Conflict");
+    request(18080, "POST /control/record/directory/unknown HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", "400 Bad Request");
+    request(18080, "POST /control/record/directory/missing HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", "503 Service Unavailable");
+    request(18080, "GET /control/record/directory/local HTTP/1.1\r\nHost: localhost\r\n\r\n", "405 Method Not Allowed");
+    test_record_directory = recordings_directory;
+    app_stats_update_recording(&stats, 0, 0, 0, 0, 0, 0, 0, 600,
+                               recordings_directory, "");
+    request(18080, "GET /recordings HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"name\":\"record_unit.mp4\"");
+    request(18080, "GET /recordings HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"name\":\"record_legacy.h264.part\"");
+    request(18080, "GET /recordings/file/record_unit.mp4 HTTP/1.1\r\nHost: localhost\r\n\r\n", "\r\n\r\n0123456789");
+    request(18080, "GET /recordings/file/record_unit.mp4 HTTP/1.1\r\nHost: localhost\r\nRange: bytes=2-5\r\n\r\n", "206 Partial Content");
+    request(18080, "GET /recordings/file/record_unit.mp4 HTTP/1.1\r\nHost: localhost\r\nRange: bytes=2-5\r\n\r\n", "\r\n\r\n2345");
+    request(18080, "GET /recordings/download/record_legacy.h264.part HTTP/1.1\r\nHost: localhost\r\n\r\n", "Content-Disposition: attachment");
+    app_stats_update_recording(&stats, 1, 0, 0, 0, 0, 0, 0, 600,
+                               recordings_directory, mp4_path);
+    request(18080, "POST /control/recordings/delete/record_unit.mp4.part HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", "409 Conflict");
+    app_stats_update_recording(&stats, 0, 0, 0, 0, 0, 0, 0, 600,
+                               recordings_directory, "");
+    request(18080, "POST /control/recordings/recover/record_legacy.h264.part HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", "422 Unprocessable Content");
+    request(18080, "POST /control/recordings/delete/record_legacy.h264.part HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", "\"deleted\":\"record_legacy.h264.part\"");
+    request(18080, "POST /control/recordings/delete/record_unit.mp4 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", "\"deleted\":\"record_unit.mp4\"");
+    request(18080, "GET /recordings/file/record_unit.mp4 HTTP/1.1\r\nHost: localhost\r\n\r\n", "404 Not Found");
     request(18080, "GET /clients HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"active\":2,\"playing\":1,\"capacity\":8");
     request(18080, "GET /clients HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"ip\":\"192.168.1.20\"");
     request(18080, "GET /clients HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"session\":\"00000001\"");
@@ -163,8 +235,10 @@ int main(void)
     assert(restart_requests == 1);
     assert(disconnect_requests == 2);
     assert(strcmp(disconnected_session, "99999999") == 0);
+    assert(directory_requests == 4);
     http_control_server_stop(&server);
     app_stats_deinit(&stats);
+    assert(rmdir(recordings_directory) == 0);
     puts("http_control_server_test: PASS");
     return 0;
 }

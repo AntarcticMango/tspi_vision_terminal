@@ -116,6 +116,13 @@ void mpp_h264_rtsp_record_snapshot(mpp_h264_rtsp_t *streamer,
     h264_recorder_snapshot(streamer ? &streamer->recorder : NULL, snapshot);
 }
 
+int mpp_h264_rtsp_set_record_directory(mpp_h264_rtsp_t *streamer,
+                                       const char *directory)
+{
+    if (!streamer) return -1;
+    return h264_recorder_set_directory(&streamer->recorder, directory);
+}
+
 /*
  * mpp_h264_rtsp_take_idr_request
  * 读取并清除待处理的 IDR 请求标志。
@@ -551,19 +558,29 @@ int mpp_h264_rtsp_init(mpp_h264_rtsp_t *streamer,
     };
 
     int ret = rtsp_h264_server_init(&streamer->rtsp_server, &rtsp_cfg);
-    free(extra_data);
 
     if (ret < 0) {
+        free(extra_data);
         mpp_h264_rtsp_deinit(streamer);
         return -1;
     }
 
-    if (h264_recorder_init(&streamer->recorder,
-                           cfg->record_dir ? cfg->record_dir : "./recordings") < 0) {
+    h264_recorder_config_t recorder_cfg = {
+        .directory = cfg->record_dir ? cfg->record_dir : "./recordings",
+        .width = streamer->width,
+        .height = streamer->height,
+        .fps = streamer->fps,
+        .segment_duration_seconds = H264_RECORDER_DEFAULT_SEGMENT_SECONDS,
+        .codec_extra_data = extra_data,
+        .codec_extra_data_size = extra_data_size,
+    };
+    if (h264_recorder_init(&streamer->recorder, &recorder_cfg) < 0) {
+        free(extra_data);
         fprintf(stderr, "mpp_h264_rtsp: cannot initialize recording directory\n");
         mpp_h264_rtsp_deinit(streamer);
         return -1;
     }
+    free(extra_data);
 
     fprintf(stderr,
             "mpp_h264_rtsp: %dx%d@%d bitrate=%d stride=%dx%d\n",
@@ -632,6 +649,11 @@ static int encode_one_packet(mpp_h264_rtsp_t *streamer)
         }
         rtsp_h264_server_send_h264(&streamer->rtsp_server, pos, len);
         h264_recorder_push(&streamer->recorder, pos, len);
+        if (h264_recorder_take_idr_request(&streamer->recorder)) {
+            mpp_h264_rtsp_request_idr(streamer);
+            fprintf(stderr,
+                    "mpp_h264_rtsp: IDR requested for next MP4 segment\n");
+        }
         streamer->packets_out++;
     }
 

@@ -20,6 +20,11 @@ typedef int (*http_control_command_fn)(void *opaque);
 typedef int (*http_clients_snapshot_fn)(void *opaque,
                                         rtsp_h264_clients_snapshot_t *snapshot);
 typedef int (*http_disconnect_client_fn)(void *opaque, const char *session_id);
+typedef int (*http_record_directory_fn)(void *opaque, const char *target_id);
+
+#define HTTP_RECORD_DIRECTORY_BUSY (-2)
+#define HTTP_RECORD_DIRECTORY_UNKNOWN (-3)
+#define HTTP_RECORD_DIRECTORY_UNAVAILABLE (-4)
 
 /* HTTP server 启动配置，调用 start 后其中的指针必须保持有效直到 stop 返回。 */
 typedef struct http_control_server_config {
@@ -31,6 +36,7 @@ typedef struct http_control_server_config {
     http_control_command_fn request_idr;
     http_control_command_fn start_recording;
     http_control_command_fn stop_recording;
+    http_record_directory_fn set_record_directory;
     http_control_command_fn restart_stream;
     void *control_opaque;
     /* GET /clients 和 /status 的 RTSP 客户端计数来源；NULL 返回空列表。 */
@@ -50,17 +56,25 @@ typedef struct http_control_server {
     /* 主线程与 HTTP 线程共享的退出标志。 */
     atomic_int running;
     pthread_t thread;
+    /* 每个 HTTP 连接独立处理，避免 MP4 下载阻塞状态和控制请求。 */
+    pthread_mutex_t workers_mutex;
+    pthread_cond_t workers_drained;
+    int workers_sync_initialized;
+    int active_workers;
     /* 外部对象均不转移所有权，必须比 HTTP 线程存活更久。 */
     app_stats_t *stats;
     http_control_command_fn request_idr;
     http_control_command_fn start_recording;
     http_control_command_fn stop_recording;
+    http_record_directory_fn set_record_directory;
     http_control_command_fn restart_stream;
     void *control_opaque;
     http_clients_snapshot_fn clients_snapshot;
     http_disconnect_client_fn disconnect_rtsp_client;
-    /* 仅由单个 HTTP 工作线程采样，无需占用媒体主线程。 */
+    /* HTTP 工作线程共享采样器，使用独立 mutex 保证相邻采样一致。 */
     system_metrics_t system_metrics;
+    pthread_mutex_t system_metrics_mutex;
+    int system_metrics_mutex_initialized;
 #ifdef ENABLE_JPEG_PREVIEW
     jpeg_preview_t *preview;
 #endif

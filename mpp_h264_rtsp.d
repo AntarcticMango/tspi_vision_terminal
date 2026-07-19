@@ -1,5 +1,5 @@
 mpp_h264_rtsp.o: mpp_h264_rtsp.c mpp_h264_rtsp.h frame_queue.h \
- h264_recorder.h rtsp_h264_server.h \
+ h264_recorder.h fmp4_muxer.h rtsp_h264_server.h \
  /work/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot/usr/include/rockchip/rk_mpi.h \
  /work/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot/usr/include/rockchip/rk_mpi_cmd.h \
  /work/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot/usr/include/rockchip/rk_vdec_cmd.h \
@@ -22,6 +22,7 @@ mpp_h264_rtsp.o: mpp_h264_rtsp.c mpp_h264_rtsp.h frame_queue.h \
 mpp_h264_rtsp.h:
 frame_queue.h:
 h264_recorder.h:
+fmp4_muxer.h:
 rtsp_h264_server.h:
 /work/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot/usr/include/rockchip/rk_mpi.h:
 /work/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot/usr/include/rockchip/rk_mpi_cmd.h:

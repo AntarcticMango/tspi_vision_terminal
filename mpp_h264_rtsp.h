@@ -33,7 +33,7 @@ typedef struct mpp_h264_rtsp_config {
     int rtsp_port;
     /* RTSP 路径；NULL 使用 live。 */
     const char *rtsp_path;
-    /* 裸 H.264 录像目录；NULL 使用 ./recordings。 */
+    /* 分段 MP4 录像目录；上层通常先完成 SD 卡优先选择，NULL 兜底为 ./recordings。 */
     const char *record_dir;
 } mpp_h264_rtsp_config_t;
 
@@ -66,7 +66,7 @@ typedef struct mpp_h264_rtsp {
     int idr_request_pending;
     int restart_request_pending;
     int idr_debug_frames_remaining;
-    /* 编码 packet 的异步文件录像器。 */
+    /* 将编码 packet 异步封装为分段 fragmented MP4 的录像器。 */
     h264_recorder_t recorder;
     /* 内置 RTSP/RTP H.264 发送器。 */
     rtsp_h264_server_t rtsp_server;
@@ -90,11 +90,13 @@ int mpp_h264_rtsp_request_idr(mpp_h264_rtsp_t *streamer);
 /* 线程安全地请求编码线程重置编码器并输出新的 IDR。 */
 int mpp_h264_rtsp_request_restart(mpp_h264_rtsp_t *streamer);
 
-/* 开始/停止保存裸 H.264 录像。 */
+/* 开始/停止保存10分钟分段的 fragmented MP4 录像。 */
 int mpp_h264_rtsp_record_start(mpp_h264_rtsp_t *streamer);
 int mpp_h264_rtsp_record_stop(mpp_h264_rtsp_t *streamer);
 void mpp_h264_rtsp_record_snapshot(mpp_h264_rtsp_t *streamer,
                                    h264_recorder_snapshot_t *snapshot);
+int mpp_h264_rtsp_set_record_directory(mpp_h264_rtsp_t *streamer,
+                                       const char *directory);
 
 /* 释放 RTSP 服务、MPP 编码器配置和 buffer 池。 */
 void mpp_h264_rtsp_deinit(mpp_h264_rtsp_t *streamer);

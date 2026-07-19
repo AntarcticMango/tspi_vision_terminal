@@ -9,7 +9,8 @@
  * 4. 按参数可选初始化 UDP 原始帧输出或 MPP H.264 + RTSP 输出。
  * 5. 初始化线程安全的统一 stats、JPEG 预览线程，并按编译选项启动 HTTP 控制线程。
  * 6. 主线程循环消费帧、驱动输出模块，并按 2 FPS 向预览存储投递最新帧。
- * 7. HTTP 线程通过 GET /status 读取 stats，通过 GET /snapshot.jpg 返回预览。
+ * 7. HTTP 线程通过 GET /status 读取 stats，通过 GET /snapshot.jpg 返回预览，
+ *    并允许在未录像时切换受控保存目录（默认自动优先外置 SD 卡）。
  * 8. 收到 Ctrl+C 或停止信号后，依次停止 HTTP、采集和输出模块并释放资源。
  */
 
@@ -35,6 +36,7 @@
 
 #ifdef ENABLE_MPP_RTSP
 #include "mpp_h264_rtsp.h"
+#include "recording_storage.h"
 #endif
 
 /* =========================
@@ -115,7 +117,9 @@ static void sync_recording_stats(http_media_control_context_t *context)
     app_stats_update_recording(context->stats, snapshot.active,
                                snapshot.bytes_written, snapshot.packets_written,
                                snapshot.packets_dropped, snapshot.files_completed,
-                               snapshot.current_path);
+                               snapshot.write_errors, snapshot.waiting_for_idr,
+                               snapshot.segment_duration_seconds,
+                               snapshot.directory, snapshot.current_path);
 }
 
 static int http_request_idr(void *opaque)
@@ -127,7 +131,16 @@ static int http_request_idr(void *opaque)
 static int http_start_recording(void *opaque)
 {
     http_media_control_context_t *context = opaque;
-    int ret = mpp_h264_rtsp_record_start(context->streamer);
+    h264_recorder_snapshot_t snapshot;
+    int ret;
+
+    mpp_h264_rtsp_record_snapshot(context->streamer, &snapshot);
+    if (recording_storage_validate_directory(snapshot.directory) < 0) {
+        fprintf(stderr, "recording: storage is no longer mounted or writable: %s\n",
+                snapshot.directory);
+        return -1;
+    }
+    ret = mpp_h264_rtsp_record_start(context->streamer);
     sync_recording_stats(context);
     return ret;
 }
@@ -158,6 +171,25 @@ static int http_disconnect_rtsp_client(void *opaque, const char *session_id)
     http_media_control_context_t *context = opaque;
     return mpp_h264_rtsp_disconnect_client(context->streamer, session_id);
 }
+
+static int http_set_record_directory(void *opaque, const char *target_id)
+{
+    http_media_control_context_t *context = opaque;
+    char directory[RECORDING_STORAGE_PATH_MAX];
+    int result = recording_storage_resolve(target_id, directory, sizeof(directory));
+    if (result == RECORDING_STORAGE_UNKNOWN) {
+        return HTTP_RECORD_DIRECTORY_UNKNOWN;
+    }
+    if (result == RECORDING_STORAGE_UNAVAILABLE) {
+        return HTTP_RECORD_DIRECTORY_UNAVAILABLE;
+    }
+    if (result < 0) return HTTP_RECORD_DIRECTORY_UNAVAILABLE;
+
+    result = mpp_h264_rtsp_set_record_directory(context->streamer, directory);
+    sync_recording_stats(context);
+    if (result == H264_RECORDER_BUSY) return HTTP_RECORD_DIRECTORY_BUSY;
+    return result < 0 ? HTTP_RECORD_DIRECTORY_UNAVAILABLE : 0;
+}
 #endif
 
 /*
@@ -187,7 +219,7 @@ static void usage(const char *prog)
     fprintf(stderr, "  --rtsp-path <path>         RTSP path, default live\n");
     fprintf(stderr, "  --rtsp-bitrate <bps>       H.264 bitrate, default 4000000\n");
     fprintf(stderr, "  --http-port <port>         HTTP control port, default 8080\n");
-    fprintf(stderr, "  --record-dir <directory>   H.264 recording directory, default ./recordings\n");
+    fprintf(stderr, "  --record-dir <directory>   MP4 recording directory, default auto (SD card first)\n");
     fprintf(stderr, "Legacy UDP form is still accepted: %s [device] [width] [height] [fps] <ip> <port>\n", prog);
 }
 
@@ -242,7 +274,7 @@ static void app_config_set_defaults(app_config_t *cfg)
     cfg->rtsp_bitrate = 4000000;
     cfg->rtsp_path = "live";
     cfg->http_port = 8080;
-    cfg->record_dir = "./recordings";
+    cfg->record_dir = NULL;
 }
 
 /*
@@ -401,6 +433,25 @@ int main(int argc, char *argv[])
         usage(argv[0]);
         return -1;
     }
+
+#ifdef ENABLE_MPP_RTSP
+    char automatic_record_directory[RECORDING_STORAGE_PATH_MAX];
+    if (args.rtsp_requested && !args.record_dir) {
+        if (recording_storage_resolve("auto", automatic_record_directory,
+                                      sizeof(automatic_record_directory)) < 0) {
+            snprintf(automatic_record_directory,
+                     sizeof(automatic_record_directory), "./recordings");
+            fprintf(stderr,
+                    "recording: no writable storage detected; using %s as "
+                    "fallback (recording may be unavailable)\n",
+                    automatic_record_directory);
+        } else {
+            fprintf(stderr, "recording: auto-selected directory %s\n",
+                    automatic_record_directory);
+        }
+        args.record_dir = automatic_record_directory;
+    }
+#endif
 
     /*
      * RTSP 依赖 Rockchip MPP。若编译时没有 ENABLE_MPP_RTSP，
@@ -586,6 +637,7 @@ int main(int argc, char *argv[])
         .streamer = &rtsp_streamer,
         .stats = &app_stats,
     };
+    if (rtsp_enabled) sync_recording_stats(&http_media_context);
 #endif
     http_control_server_config_t http_cfg = {
         .port = args.http_port,
@@ -594,6 +646,7 @@ int main(int argc, char *argv[])
         .request_idr = rtsp_enabled ? http_request_idr : NULL,
         .start_recording = rtsp_enabled ? http_start_recording : NULL,
         .stop_recording = rtsp_enabled ? http_stop_recording : NULL,
+        .set_record_directory = rtsp_enabled ? http_set_record_directory : NULL,
         .restart_stream = rtsp_enabled ? http_restart_stream : NULL,
         .control_opaque = rtsp_enabled ? &http_media_context : NULL,
         .clients_snapshot = rtsp_enabled ? http_clients_snapshot : NULL,
@@ -602,6 +655,7 @@ int main(int argc, char *argv[])
         .request_idr = NULL,
         .start_recording = NULL,
         .stop_recording = NULL,
+        .set_record_directory = NULL,
         .restart_stream = NULL,
         .control_opaque = NULL,
         .clients_snapshot = NULL,
