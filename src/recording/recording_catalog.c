@@ -195,6 +195,51 @@ int recording_catalog_delete(const char *directory, const char *name)
     return result;
 }
 
+int recording_catalog_delete_oldest(const char *directory)
+{
+    DIR *dir;
+    struct dirent *entry;
+    struct stat oldest_stat;
+    char oldest_name[RECORDING_CATALOG_NAME_MAX] = "";
+    int directory_fd;
+    int result;
+
+    if (!directory || !directory[0]) return -1;
+    directory_fd = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (directory_fd < 0) return -1;
+    dir = fdopendir(dup(directory_fd));
+    if (!dir) {
+        close(directory_fd);
+        return -1;
+    }
+    memset(&oldest_stat, 0, sizeof(oldest_stat));
+    while ((entry = readdir(dir)) != NULL) {
+        recording_file_kind_t kind = classify_name(entry->d_name);
+        struct stat st;
+        if ((kind != RECORDING_FILE_MP4 && kind != RECORDING_FILE_H264) ||
+            fstatat(directory_fd, entry->d_name, &st,
+                    AT_SYMLINK_NOFOLLOW) < 0 || !S_ISREG(st.st_mode)) continue;
+        if (!oldest_name[0] || st.st_mtime < oldest_stat.st_mtime ||
+            (st.st_mtime == oldest_stat.st_mtime &&
+             strcmp(entry->d_name, oldest_name) < 0)) {
+            oldest_stat = st;
+            snprintf(oldest_name, sizeof(oldest_name), "%.159s",
+                     entry->d_name);
+        }
+    }
+    closedir(dir);
+    if (!oldest_name[0]) {
+        close(directory_fd);
+        return 0;
+    }
+    result = unlinkat(directory_fd, oldest_name, 0);
+    if (result == 0 && fsync(directory_fd) < 0 && errno != EINVAL) result = -1;
+    close(directory_fd);
+    if (result < 0) return -1;
+    LOG_INFO("recording_catalog: deleted oldest recording %s\n", oldest_name);
+    return 1;
+}
+
 static uint32_t read_u32(const uint8_t bytes[4])
 {
     return ((uint32_t)bytes[0] << 24) | ((uint32_t)bytes[1] << 16) |

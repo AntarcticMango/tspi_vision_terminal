@@ -126,6 +126,15 @@ int mpp_h264_rtsp_set_record_directory(mpp_h264_rtsp_t *streamer,
     return h264_recorder_set_directory(&streamer->recorder, directory);
 }
 
+int mpp_h264_rtsp_set_storage_policy(mpp_h264_rtsp_t *streamer,
+                                     int full_policy,
+                                     uint64_t minimum_free_bytes)
+{
+    if (!streamer) return -1;
+    return h264_recorder_set_storage_policy(&streamer->recorder, full_policy,
+                                            minimum_free_bytes);
+}
+
 /*
  * mpp_h264_rtsp_take_idr_request
  * 读取并清除待处理的 IDR 请求标志。

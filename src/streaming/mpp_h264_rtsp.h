@@ -97,6 +97,9 @@ void mpp_h264_rtsp_record_snapshot(mpp_h264_rtsp_t *streamer,
                                    h264_recorder_snapshot_t *snapshot);
 int mpp_h264_rtsp_set_record_directory(mpp_h264_rtsp_t *streamer,
                                        const char *directory);
+int mpp_h264_rtsp_set_storage_policy(mpp_h264_rtsp_t *streamer,
+                                     int full_policy,
+                                     uint64_t minimum_free_bytes);
 
 /* 释放 RTSP 服务、MPP 编码器配置和 buffer 池。 */
 void mpp_h264_rtsp_deinit(mpp_h264_rtsp_t *streamer);

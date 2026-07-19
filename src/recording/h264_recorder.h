@@ -4,13 +4,20 @@
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <time.h>
 
 #include "recording/fmp4_muxer.h"
 
 #define H264_RECORDER_PATH_MAX 512
 #define H264_RECORDER_QUEUE_CAPACITY 64
 #define H264_RECORDER_BUSY (-2)
+#define H264_RECORDER_SPACE_STOPPED (-3)
 #define H264_RECORDER_DEFAULT_SEGMENT_SECONDS 600
+
+typedef enum h264_recorder_full_policy {
+    H264_RECORDER_FULL_STOP = 0,
+    H264_RECORDER_FULL_DELETE_OLDEST = 1,
+} h264_recorder_full_policy_t;
 
 typedef struct h264_recorder_config {
     const char *directory;
@@ -36,6 +43,9 @@ typedef struct h264_recorder_snapshot {
     unsigned long write_errors;
     int waiting_for_idr;
     int segment_duration_seconds;
+    int full_policy;
+    uint64_t minimum_free_bytes;
+    int stopped_by_space;
     char directory[H264_RECORDER_PATH_MAX];
     char current_path[H264_RECORDER_PATH_MAX];
 } h264_recorder_snapshot_t;
@@ -61,6 +71,10 @@ typedef struct h264_recorder {
     int rotate_pending;
     int idr_request_pending;
     int write_failed;
+    int full_policy;
+    uint64_t minimum_free_bytes;
+    time_t last_space_check;
+    int stopped_by_space;
     uint64_t segment_frames;
     unsigned long segment_sequence;
     fmp4_parameter_sets_t parameter_sets;
@@ -87,6 +101,9 @@ int h264_recorder_stop(h264_recorder_t *recorder);
 /* 仅允许在未录像时切换目录；录像中返回 H264_RECORDER_BUSY。 */
 int h264_recorder_set_directory(h264_recorder_t *recorder,
                                 const char *directory);
+int h264_recorder_set_storage_policy(h264_recorder_t *recorder,
+                                     int full_policy,
+                                     uint64_t minimum_free_bytes);
 int h264_recorder_push(h264_recorder_t *recorder, const void *data, size_t size);
 /* 由媒体线程消费自动分段产生的 IDR 请求。 */
 int h264_recorder_take_idr_request(h264_recorder_t *recorder);

@@ -16,6 +16,7 @@ static int restart_requests;
 static int disconnect_requests;
 static int directory_requests;
 static int eject_requests;
+static int policy_requests;
 static char disconnected_session[32];
 static app_stats_t *test_stats;
 static const char *test_record_directory = "/tmp";
@@ -124,12 +125,26 @@ static int set_record_directory(void *opaque, const char *target_id)
     return 0;
 }
 
-static int storage_snapshot(void *opaque, char *mount_point,
-                            size_t mount_point_size)
+static int storage_snapshot(void *opaque, http_storage_status_t *status)
 {
     (void)opaque;
-    snprintf(mount_point, mount_point_size, "/media/test-sd");
+    memset(status, 0, sizeof(*status));
+    status->mounted = 1;
+    status->total_bytes = 1024 * 1024;
+    status->available_bytes = 512 * 1024;
+    snprintf(status->mount_point, sizeof(status->mount_point),
+             "/media/test-sd");
     return 1;
+}
+
+static int set_storage_policy(void *opaque, int policy,
+                              uint64_t minimum_free_bytes)
+{
+    (void)opaque;
+    assert(policy == 1);
+    assert(minimum_free_bytes == 256ULL * 1024ULL * 1024ULL);
+    policy_requests++;
+    return 0;
 }
 
 static int eject_storage(void *opaque)
@@ -180,6 +195,7 @@ int main(void)
         .stop_recording = stop_recording,
         .set_record_directory = set_record_directory,
         .storage_snapshot = storage_snapshot,
+        .set_storage_policy = set_storage_policy,
         .eject_storage = eject_storage,
         .restart_stream = restart_stream,
         .control_opaque = NULL,
@@ -210,6 +226,8 @@ int main(void)
     request(18080, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"format\": \"fragmented_mp4\"");
     request(18080, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"storage\": {\"sd_mounted\": true");
     request(18080, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"sd_mount_point\": \"/media/test-sd\"");
+    request(18080, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"total_bytes\": 1048576");
+    request(18080, "POST /control/storage/policy/delete_oldest/256 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", "\"ok\":true");
     request(18080, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"segment_duration_seconds\": 0");
     request(18080, "POST /control/record/directory/local HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", "\"directory\":\"./recordings\"");
     request(18080, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"directory\": \"./recordings\"");
@@ -262,6 +280,7 @@ int main(void)
     assert(disconnect_requests == 2);
     assert(strcmp(disconnected_session, "99999999") == 0);
     assert(directory_requests == 4);
+    assert(policy_requests == 1);
     http_control_server_stop(&server);
     app_stats_deinit(&stats);
     assert(rmdir(recordings_directory) == 0);

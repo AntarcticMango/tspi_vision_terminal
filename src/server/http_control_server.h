@@ -21,8 +21,19 @@ typedef int (*http_clients_snapshot_fn)(void *opaque,
                                         rtsp_h264_clients_snapshot_t *snapshot);
 typedef int (*http_disconnect_client_fn)(void *opaque, const char *session_id);
 typedef int (*http_record_directory_fn)(void *opaque, const char *target_id);
-typedef int (*http_storage_snapshot_fn)(void *opaque, char *mount_point,
-                                        size_t mount_point_size);
+typedef struct http_storage_status {
+    int mounted;
+    uint64_t total_bytes;
+    uint64_t available_bytes;
+    int full_policy;
+    uint64_t minimum_free_bytes;
+    int stopped_by_space;
+    char mount_point[APP_STATS_PATH_MAX];
+} http_storage_status_t;
+typedef int (*http_storage_snapshot_fn)(void *opaque,
+                                        http_storage_status_t *status);
+typedef int (*http_storage_policy_fn)(void *opaque, int full_policy,
+                                      uint64_t minimum_free_bytes);
 
 #define HTTP_RECORD_DIRECTORY_BUSY (-2)
 #define HTTP_RECORD_DIRECTORY_UNKNOWN (-3)
@@ -42,6 +53,7 @@ typedef struct http_control_server_config {
     http_control_command_fn stop_recording;
     http_record_directory_fn set_record_directory;
     http_storage_snapshot_fn storage_snapshot;
+    http_storage_policy_fn set_storage_policy;
     http_control_command_fn eject_storage;
     http_control_command_fn restart_stream;
     void *control_opaque;
@@ -74,6 +86,7 @@ typedef struct http_control_server {
     http_control_command_fn stop_recording;
     http_record_directory_fn set_record_directory;
     http_storage_snapshot_fn storage_snapshot;
+    http_storage_policy_fn set_storage_policy;
     http_control_command_fn eject_storage;
     http_control_command_fn restart_stream;
     void *control_opaque;

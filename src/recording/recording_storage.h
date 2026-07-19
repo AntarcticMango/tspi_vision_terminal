@@ -2,6 +2,7 @@
 #define RECORDING_STORAGE_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #define RECORDING_STORAGE_PATH_MAX 512
 #define RECORDING_STORAGE_UNKNOWN (-2)
@@ -27,6 +28,15 @@ int recording_storage_validate_directory(const char *directory);
 /* 查询当前外置 SD 卡；返回 1 表示存在，0 表示未挂载。 */
 int recording_storage_sdcard_status(char *mount_point,
                                     size_t mount_point_size);
+
+typedef struct recording_storage_status {
+    int mounted;
+    uint64_t total_bytes;
+    uint64_t available_bytes;
+    char mount_point[RECORDING_STORAGE_PATH_MAX];
+} recording_storage_status_t;
+
+int recording_storage_sdcard_snapshot(recording_storage_status_t *snapshot);
 
 /* 安全卸载当前识别到的外置 SD 卡；失败时返回负值并保留 errno。 */
 int recording_storage_eject_sdcard(char *mount_point,

@@ -20,7 +20,7 @@
 #include <unistd.h>
 
 #define HTTP_REQUEST_MAX 4096
-#define HTTP_BODY_MAX 4096
+#define HTTP_BODY_MAX 8192
 #define HTTP_MAX_WORKERS 16
 #define HTTP_DISCONNECT_PREFIX "/control/client/disconnect/"
 #define HTTP_RECORD_DIRECTORY_PREFIX "/control/record/directory/"
@@ -28,6 +28,7 @@
 #define HTTP_RECORDING_DOWNLOAD_PREFIX "/recordings/download/"
 #define HTTP_RECORDING_DELETE_PREFIX "/control/recordings/delete/"
 #define HTTP_RECORDING_RECOVER_PREFIX "/control/recordings/recover/"
+#define HTTP_STORAGE_POLICY_PREFIX "/control/storage/policy/"
 
 static int valid_session_id(const char *session_id)
 {
@@ -405,7 +406,7 @@ static void handle_status(http_control_server_t *server, int fd)
     char body[HTTP_BODY_MAX];
     char recording_path[APP_STATS_PATH_MAX * 2];
     char recording_directory[APP_STATS_PATH_MAX * 2];
-    char sd_mount_point[APP_STATS_PATH_MAX];
+    http_storage_status_t storage;
     char escaped_sd_mount_point[APP_STATS_PATH_MAX * 2];
     int sd_mounted = 0;
     rtsp_h264_clients_snapshot_t clients;
@@ -418,13 +419,12 @@ static void handle_status(http_control_server_t *server, int fd)
     json_escape(s.recording_path, recording_path, sizeof(recording_path));
     json_escape(s.recording_directory, recording_directory,
                 sizeof(recording_directory));
-    sd_mount_point[0] = '\0';
+    memset(&storage, 0, sizeof(storage));
     if (server->storage_snapshot) {
         sd_mounted = server->storage_snapshot(server->control_opaque,
-                                              sd_mount_point,
-                                              sizeof(sd_mount_point)) > 0;
+                                              &storage) > 0;
     }
-    json_escape(sd_mount_point, escaped_sd_mount_point,
+    json_escape(storage.mount_point, escaped_sd_mount_point,
                 sizeof(escaped_sd_mount_point));
     snprintf(body, sizeof(body),
              "{\n"
@@ -435,7 +435,7 @@ static void handle_status(http_control_server_t *server, int fd)
              "  \"rtsp\": {\"enabled\": %s, \"active_clients\": %d, \"playing_clients\": %d, \"max_clients\": %d},\n"
              "  \"rtp\": {\"packets_sent\": %lu},\n"
              "  \"system\": {\"cpu_valid\": %s, \"cpu_usage_percent\": %.2f, \"memory_valid\": %s, \"memory_available_bytes\": %llu, \"memory_total_bytes\": %llu, \"network_valid\": %s, \"network_download_bytes_per_second\": %.2f, \"network_upload_bytes_per_second\": %.2f},\n"
-             "  \"storage\": {\"sd_mounted\": %s, \"sd_mount_point\": \"%s\", \"safe_eject_available\": %s},\n"
+             "  \"storage\": {\"sd_mounted\": %s, \"sd_mount_point\": \"%s\", \"safe_eject_available\": %s, \"total_bytes\": %llu, \"available_bytes\": %llu, \"used_percent\": %.2f, \"full_policy\": \"%s\", \"minimum_free_bytes\": %llu, \"space_warning\": %s, \"stopped_by_space\": %s},\n"
              "  \"recording\": {\"active\": %s, \"waiting_for_idr\": %s, \"bytes\": %lu, \"packets\": %lu, \"dropped\": %lu, \"files\": %lu, \"write_errors\": %lu, \"segment_duration_seconds\": %d, \"format\": \"fragmented_mp4\", \"directory\": \"%s\", \"path\": \"%s\"},\n"
              "  \"preview\": {\"enabled\": %s, \"frames\": %lu, \"errors\": %lu, \"width\": %d, \"height\": %d, \"age_ms\": %ld},\n"
              "  \"control_idr_requests\": %lu,\n"
@@ -456,6 +456,16 @@ static void handle_status(http_control_server_t *server, int fd)
              system.network_upload_bytes_per_second,
              sd_mounted ? "true" : "false", escaped_sd_mount_point,
              sd_mounted && !s.recording_active ? "true" : "false",
+             (unsigned long long)storage.total_bytes,
+             (unsigned long long)storage.available_bytes,
+             storage.total_bytes ?
+                 100.0 * (double)(storage.total_bytes - storage.available_bytes) /
+                     (double)storage.total_bytes : 0.0,
+             storage.full_policy == 1 ? "delete_oldest" : "stop",
+             (unsigned long long)storage.minimum_free_bytes,
+             sd_mounted && storage.available_bytes <= storage.minimum_free_bytes
+                 ? "true" : "false",
+             storage.stopped_by_space ? "true" : "false",
              s.recording_active ? "true" : "false",
              s.recording_waiting_for_idr ? "true" : "false",
              s.recording_bytes,
@@ -742,6 +752,47 @@ static void handle_client(http_control_server_t *server, int fd)
         return;
     }
 
+    if (strncmp(path, HTTP_STORAGE_POLICY_PREFIX,
+                strlen(HTTP_STORAGE_POLICY_PREFIX)) == 0) {
+        const char *value = path + strlen(HTTP_STORAGE_POLICY_PREFIX);
+        const char *slash = strchr(value, '/');
+        char policy_name[24];
+        char *end = NULL;
+        unsigned long long threshold_mib;
+        int policy;
+        if (strcmp(method, "POST") != 0) {
+            send_json(fd, 405, "Method Not Allowed",
+                      "{\"ok\":false,\"error\":\"method_not_allowed\"}\n");
+            return;
+        }
+        if (!slash || (size_t)(slash - value) >= sizeof(policy_name)) {
+            send_json(fd, 400, "Bad Request",
+                      "{\"ok\":false,\"error\":\"invalid_storage_policy\"}\n");
+            return;
+        }
+        memcpy(policy_name, value, (size_t)(slash - value));
+        policy_name[slash - value] = '\0';
+        policy = strcmp(policy_name, "delete_oldest") == 0 ? 1 :
+                 strcmp(policy_name, "stop") == 0 ? 0 : -1;
+        errno = 0;
+        threshold_mib = strtoull(slash + 1, &end, 10);
+        if (policy < 0 || errno || !end || *end != '\0' ||
+            threshold_mib > 1048576ULL) {
+            send_json(fd, 400, "Bad Request",
+                      "{\"ok\":false,\"error\":\"invalid_storage_policy\"}\n");
+            return;
+        }
+        if (!server->set_storage_policy ||
+            server->set_storage_policy(server->control_opaque, policy,
+                (uint64_t)threshold_mib * 1024ULL * 1024ULL) < 0) {
+            send_json(fd, 503, "Service Unavailable",
+                      "{\"ok\":false,\"error\":\"storage_control_unavailable\"}\n");
+            return;
+        }
+        send_json(fd, 200, "OK", "{\"ok\":true}\n");
+        return;
+    }
+
     if (strcmp(path, "/control/stream/restart") == 0) {
         unsigned long count;
         char body[256];
@@ -937,6 +988,7 @@ int http_control_server_start(http_control_server_t *server,
     server->stop_recording = cfg->stop_recording;
     server->set_record_directory = cfg->set_record_directory;
     server->storage_snapshot = cfg->storage_snapshot;
+    server->set_storage_policy = cfg->set_storage_policy;
     server->eject_storage = cfg->eject_storage;
     server->restart_stream = cfg->restart_stream;
     server->control_opaque = cfg->control_opaque;

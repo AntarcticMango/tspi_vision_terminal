@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #define PROC_MOUNTINFO_PATH "/proc/self/mountinfo"
@@ -305,6 +306,23 @@ int recording_storage_sdcard_status(char *mount_point,
     }
     return copy_directory(mount_point, mount_point_size, sd->target) == 0
                ? 1 : -1;
+}
+
+int recording_storage_sdcard_snapshot(recording_storage_status_t *snapshot)
+{
+    struct statvfs fs;
+    int status;
+
+    if (!snapshot) return -1;
+    memset(snapshot, 0, sizeof(*snapshot));
+    status = recording_storage_sdcard_status(snapshot->mount_point,
+                                             sizeof(snapshot->mount_point));
+    if (status <= 0) return status;
+    if (statvfs(snapshot->mount_point, &fs) < 0) return -1;
+    snapshot->mounted = 1;
+    snapshot->total_bytes = (uint64_t)fs.f_blocks * (uint64_t)fs.f_frsize;
+    snapshot->available_bytes = (uint64_t)fs.f_bavail * (uint64_t)fs.f_frsize;
+    return 1;
 }
 
 int recording_storage_eject_sdcard(char *mount_point,

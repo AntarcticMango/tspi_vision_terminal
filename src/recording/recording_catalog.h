@@ -31,6 +31,8 @@ int recording_catalog_open(const char *directory, const char *name,
                            int allow_part, int *file_fd,
                            uint64_t *size_bytes);
 int recording_catalog_delete(const char *directory, const char *name);
+/* 删除目录中最旧的完整录像；返回 1=已删除，0=没有可删除文件，-1=失败。 */
+int recording_catalog_delete_oldest(const char *directory);
 
 /* 截断最后一个不完整 fragment，并将 .mp4.part 原子改名为 .mp4。 */
 int recording_catalog_recover(const char *directory, const char *name,

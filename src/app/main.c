@@ -182,11 +182,33 @@ static int http_set_record_directory(void *opaque, const char *target_id)
     return 0;
 }
 
-static int http_storage_snapshot(void *opaque, char *mount_point,
-                                 size_t mount_point_size)
+static int http_storage_snapshot(void *opaque, http_storage_status_t *status)
 {
-    (void)opaque;
-    return recording_storage_sdcard_status(mount_point, mount_point_size);
+    http_media_control_context_t *context = opaque;
+    recording_storage_status_t storage;
+    h264_recorder_snapshot_t recorder;
+    int result = recording_storage_sdcard_snapshot(&storage);
+    if (!status) return -1;
+    memset(status, 0, sizeof(*status));
+    mpp_h264_rtsp_record_snapshot(context->streamer, &recorder);
+    status->full_policy = recorder.full_policy;
+    status->minimum_free_bytes = recorder.minimum_free_bytes;
+    status->stopped_by_space = recorder.stopped_by_space;
+    if (result <= 0) return result;
+    status->mounted = storage.mounted;
+    status->total_bytes = storage.total_bytes;
+    status->available_bytes = storage.available_bytes;
+    snprintf(status->mount_point, sizeof(status->mount_point), "%s",
+             storage.mount_point);
+    return 1;
+}
+
+static int http_set_storage_policy(void *opaque, int full_policy,
+                                   uint64_t minimum_free_bytes)
+{
+    http_media_control_context_t *context = opaque;
+    return mpp_h264_rtsp_set_storage_policy(context->streamer, full_policy,
+                                            minimum_free_bytes);
 }
 
 static int http_eject_storage(void *opaque)
@@ -668,6 +690,7 @@ int main(int argc, char *argv[])
         .stop_recording = rtsp_enabled ? http_stop_recording : NULL,
         .set_record_directory = rtsp_enabled ? http_set_record_directory : NULL,
         .storage_snapshot = rtsp_enabled ? http_storage_snapshot : NULL,
+        .set_storage_policy = rtsp_enabled ? http_set_storage_policy : NULL,
         .eject_storage = rtsp_enabled ? http_eject_storage : NULL,
         .restart_stream = rtsp_enabled ? http_restart_stream : NULL,
         .control_opaque = rtsp_enabled ? &http_media_context : NULL,
@@ -679,6 +702,7 @@ int main(int argc, char *argv[])
         .stop_recording = NULL,
         .set_record_directory = NULL,
         .storage_snapshot = NULL,
+        .set_storage_policy = NULL,
         .eject_storage = NULL,
         .restart_stream = NULL,
         .control_opaque = NULL,

@@ -2,6 +2,7 @@
 #include "recording_catalog.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -93,7 +94,9 @@ int main(void)
     assert(recording_catalog_open(directory, legacy_name, 0, &fd, NULL) < 0);
     assert(recording_catalog_open(directory, legacy_name, 1, &fd, NULL) == 0);
     assert(close(fd) == 0);
-    assert(recording_catalog_delete(directory, recovered_name) == 0);
+    assert(recording_catalog_delete_oldest(directory) == 1);
+    assert(access(part_path, F_OK) < 0 && errno == ENOENT);
+    assert(recording_catalog_delete_oldest(directory) == 0);
     assert(recording_catalog_delete(directory, legacy_name) == 0);
     assert(rmdir(directory) == 0);
     puts("recording_catalog_test: PASS");

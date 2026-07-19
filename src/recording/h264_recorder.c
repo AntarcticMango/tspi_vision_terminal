@@ -5,10 +5,52 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "common/logger.h"
+#include "recording/recording_catalog.h"
+
+static int check_storage_space(h264_recorder_t *recorder)
+{
+    struct statvfs fs;
+    char directory[H264_RECORDER_PATH_MAX];
+    uint64_t minimum;
+    uint64_t available;
+    int policy;
+    time_t now = time(NULL);
+
+    pthread_mutex_lock(&recorder->mutex);
+    if (recorder->stopped_by_space) {
+        pthread_mutex_unlock(&recorder->mutex);
+        return H264_RECORDER_SPACE_STOPPED;
+    }
+    if (now == recorder->last_space_check) {
+        pthread_mutex_unlock(&recorder->mutex);
+        return 0;
+    }
+    recorder->last_space_check = now;
+    snprintf(directory, sizeof(directory), "%s", recorder->directory);
+    minimum = recorder->minimum_free_bytes;
+    policy = recorder->full_policy;
+    pthread_mutex_unlock(&recorder->mutex);
+
+    if (statvfs(directory, &fs) < 0) return -1;
+    available = (uint64_t)fs.f_bavail * (uint64_t)fs.f_frsize;
+    if (available > minimum) return 0;
+    if (policy == H264_RECORDER_FULL_STOP) {
+        LOG_WARN("h264_recorder: available space reached limit; stopping recording\n");
+        return H264_RECORDER_SPACE_STOPPED;
+    }
+    for (int deleted = 0; deleted < 16 && available <= minimum; deleted++) {
+        int result = recording_catalog_delete_oldest(directory);
+        if (result <= 0) return H264_RECORDER_SPACE_STOPPED;
+        if (statvfs(directory, &fs) < 0) return -1;
+        available = (uint64_t)fs.f_bavail * (uint64_t)fs.f_frsize;
+    }
+    return available > minimum ? 0 : H264_RECORDER_SPACE_STOPPED;
+}
 
 static void free_packet(h264_record_packet_t *packet)
 {
@@ -134,6 +176,8 @@ static int write_packet(h264_recorder_t *recorder,
     uint64_t limit_frames;
     int write_result;
 
+    write_result = check_storage_space(recorder);
+    if (write_result < 0) return write_result;
     if (fmp4_parameter_sets_update(&recorder->parameter_sets,
                                    packet->data, packet->size,
                                    &contains_idr) < 0) {
@@ -205,15 +249,24 @@ static void *recorder_thread(void *opaque)
         result = write_packet(recorder, &packet);
         free_packet(&packet);
         if (result < 0 && recorder->muxer.file) {
-            /* 保留 .part 供目录恢复，关闭失败文件后不再向它追加数据。 */
-            (void)fmp4_muxer_close(&recorder->muxer);
+            if (result == H264_RECORDER_SPACE_STOPPED) {
+                /* 预留阈值通常仍有空间，尽量正常收尾当前分段。 */
+                (void)complete_segment(recorder);
+            } else {
+                /* 写盘失败时保留 .part 供目录恢复。 */
+                (void)fmp4_muxer_close(&recorder->muxer);
+            }
         }
 
         pthread_mutex_lock(&recorder->mutex);
         if (result < 0) {
             recorder->packets_dropped++;
-            if (!recorder->write_failed) recorder->write_errors++;
-            recorder->write_failed = 1;
+            if (result == H264_RECORDER_SPACE_STOPPED) {
+                recorder->stopped_by_space = 1;
+            } else {
+                if (!recorder->write_failed) recorder->write_errors++;
+                recorder->write_failed = 1;
+            }
             recorder->active = 0;
             recorder->waiting_for_idr = 0;
         }
@@ -242,6 +295,7 @@ int h264_recorder_init(h264_recorder_t *recorder,
     recorder->segment_duration_seconds = config->segment_duration_seconds > 0
         ? config->segment_duration_seconds
         : H264_RECORDER_DEFAULT_SEGMENT_SECONDS;
+    recorder->full_policy = H264_RECORDER_FULL_STOP;
     if (config->codec_extra_data && config->codec_extra_data_size > 0 &&
         fmp4_parameter_sets_update(&recorder->parameter_sets,
                                    config->codec_extra_data,
@@ -291,6 +345,8 @@ int h264_recorder_start(h264_recorder_t *recorder)
     recorder->rotate_pending = 0;
     recorder->idr_request_pending = 0;
     recorder->write_failed = 0;
+    recorder->stopped_by_space = 0;
+    recorder->last_space_check = 0;
     recorder->segment_frames = 0;
     recorder->current_path[0] = '\0';
     recorder->temporary_path[0] = '\0';
@@ -352,6 +408,21 @@ int h264_recorder_set_directory(h264_recorder_t *recorder,
         LOG_INFO("h264_recorder: directory changed to %s\n", directory);
     }
     return result;
+}
+
+int h264_recorder_set_storage_policy(h264_recorder_t *recorder,
+                                     int full_policy,
+                                     uint64_t minimum_free_bytes)
+{
+    if (!recorder || !recorder->initialized ||
+        (full_policy != H264_RECORDER_FULL_STOP &&
+         full_policy != H264_RECORDER_FULL_DELETE_OLDEST)) return -1;
+    pthread_mutex_lock(&recorder->mutex);
+    recorder->full_policy = full_policy;
+    recorder->minimum_free_bytes = minimum_free_bytes;
+    recorder->last_space_check = 0;
+    pthread_mutex_unlock(&recorder->mutex);
+    return 0;
 }
 
 int h264_recorder_push(h264_recorder_t *recorder, const void *data, size_t size)
@@ -420,6 +491,9 @@ void h264_recorder_snapshot(h264_recorder_t *recorder,
     snapshot->write_errors = recorder->write_errors;
     snapshot->waiting_for_idr = recorder->waiting_for_idr;
     snapshot->segment_duration_seconds = recorder->segment_duration_seconds;
+    snapshot->full_policy = recorder->full_policy;
+    snapshot->minimum_free_bytes = recorder->minimum_free_bytes;
+    snapshot->stopped_by_space = recorder->stopped_by_space;
     snprintf(snapshot->directory, sizeof(snapshot->directory), "%s",
              recorder->directory);
     snprintf(snapshot->current_path, sizeof(snapshot->current_path), "%s",
