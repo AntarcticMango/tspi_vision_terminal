@@ -5,6 +5,32 @@ RTSP concurrency test helper.
 The script starts many ffmpeg clients against one RTSP URL, keeps them running
 together for a short window, and reports which clients connected cleanly.
 It uses stream copy to avoid spending CPU on video decoding.
+
+# ── 使用示例 ──────────────────────────────────────────────────
+# 注意：本工具依赖本地 ffmpeg，在板端或装有 ffmpeg 的机器上运行。
+#
+#   1. 基础测试（默认 12 路客户端拉 rtsp://127.0.0.1:8554/live）：
+#      python3 tools/rtsp_concurrency_test.py
+#
+#   2. 指定 RTSP 地址和并发路数：
+#      python3 tools/rtsp_concurrency_test.py rtsp://192.168.1.88:8554/live -n 8
+#
+#   3. 使用 TCP 传输 + 自定义保持时长：
+#      python3 tools/rtsp_concurrency_test.py rtsp://192.168.1.88:8554/live \
+#          -n 16 --transport tcp --hold 30 --ramp-delay 0.5
+#
+#   -n, --clients      最大并发客户端数，默认 12
+#   --hold              所有客户端启动后保持运行秒数，默认 20
+#   --ramp-delay        每两个客户端启动间隔秒数，默认 1.0
+#   --transport         RTSP 传输协议 udp|tcp，默认 udp
+#   --ffmpeg            ffmpeg 可执行文件路径，默认 ffmpeg
+#
+#   输出指标：
+#     clean      – 无任何错误，正常接收帧
+#     playable   – 连接成功且有输出帧（可能有轻微错误）
+#     connected  – 仅 RTSP 握手成功
+#     failed     – 中途退出或从未连通
+# ─────────────────────────────────────────────────────────────
 """
 
 from __future__ import annotations

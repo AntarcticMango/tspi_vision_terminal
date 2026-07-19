@@ -1,74 +1,244 @@
 [
     {
         "arguments": [
-            "/home/ding/tspi/linux/buildroot/output/rockchip_rk3566/host/bin/aarch64-buildroot-linux-gnu-gcc",
+            "cc",
             "-c",
+            "--sysroot=/work/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot",
+            "-Isrc",
+            "-DDEBUG",
+            "-DENABLE_HTTP_CONTROL",
+            "-DENABLE_JPEG_PREVIEW",
             "-Wall",
             "-Wextra",
-            "-O2",
             "-pthread",
-            "--sysroot=/home/ding/tspi/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot",
-            "-DENABLE_MPP_RTSP",
-            "-I/home/ding/tspi/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot/usr/include/rockchip",
+            "-g3",
+            "-O0",
+            "-fno-omit-frame-pointer",
             "-o",
-            "frame_queue.o",
-            "frame_queue.c"
+            "build/capture/frame_queue.o",
+            "src/capture/frame_queue.c"
         ],
-        "directory": "/home/ding/tspi/linux_use/rk3566_capture_thread_project",
-        "file": "frame_queue.c"
+        "directory": "/work/linux_use/rk3566_capture_thread_project",
+        "file": "src/capture/frame_queue.c"
     },
     {
         "arguments": [
-            "/home/ding/tspi/linux/buildroot/output/rockchip_rk3566/host/bin/aarch64-buildroot-linux-gnu-gcc",
+            "cc",
             "-c",
+            "--sysroot=/work/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot",
+            "-Isrc",
+            "-DDEBUG",
+            "-DENABLE_HTTP_CONTROL",
+            "-DENABLE_JPEG_PREVIEW",
             "-Wall",
             "-Wextra",
-            "-O2",
             "-pthread",
-            "--sysroot=/home/ding/tspi/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot",
-            "-DENABLE_MPP_RTSP",
-            "-I/home/ding/tspi/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot/usr/include/rockchip",
+            "-g3",
+            "-O0",
+            "-fno-omit-frame-pointer",
             "-o",
-            "camera_capture.o",
-            "camera_capture.c"
+            "build/capture/camera_capture.o",
+            "src/capture/camera_capture.c"
         ],
-        "directory": "/home/ding/tspi/linux_use/rk3566_capture_thread_project",
-        "file": "camera_capture.c"
+        "directory": "/work/linux_use/rk3566_capture_thread_project",
+        "file": "src/capture/camera_capture.c"
     },
     {
         "arguments": [
-            "/home/ding/tspi/linux/buildroot/output/rockchip_rk3566/host/bin/aarch64-buildroot-linux-gnu-gcc",
+            "cc",
             "-c",
+            "--sysroot=/work/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot",
+            "-Isrc",
+            "-DDEBUG",
+            "-DENABLE_HTTP_CONTROL",
+            "-DENABLE_JPEG_PREVIEW",
             "-Wall",
             "-Wextra",
-            "-O2",
             "-pthread",
-            "--sysroot=/home/ding/tspi/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot",
-            "-DENABLE_MPP_RTSP",
-            "-I/home/ding/tspi/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot/usr/include/rockchip",
+            "-g3",
+            "-O0",
+            "-fno-omit-frame-pointer",
             "-o",
-            "udp_streamer.o",
-            "udp_streamer.c"
+            "build/preview/preview_frame_store.o",
+            "src/preview/preview_frame_store.c"
         ],
-        "directory": "/home/ding/tspi/linux_use/rk3566_capture_thread_project",
-        "file": "udp_streamer.c"
+        "directory": "/work/linux_use/rk3566_capture_thread_project",
+        "file": "src/preview/preview_frame_store.c"
     },
     {
         "arguments": [
-            "/home/ding/tspi/linux/buildroot/output/rockchip_rk3566/host/bin/aarch64-buildroot-linux-gnu-gcc",
+            "cc",
             "-c",
+            "--sysroot=/work/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot",
+            "-Isrc",
+            "-DDEBUG",
+            "-DENABLE_HTTP_CONTROL",
+            "-DENABLE_JPEG_PREVIEW",
             "-Wall",
             "-Wextra",
-            "-O2",
             "-pthread",
-            "--sysroot=/home/ding/tspi/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot",
-            "-DENABLE_MPP_RTSP",
-            "-I/home/ding/tspi/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot/usr/include/rockchip",
+            "-g3",
+            "-O0",
+            "-fno-omit-frame-pointer",
             "-o",
-            "main.o",
-            "main.c"
+            "build/preview/jpeg_preview.o",
+            "src/preview/jpeg_preview.c"
         ],
-        "directory": "/home/ding/tspi/linux_use/rk3566_capture_thread_project",
-        "file": "main.c"
+        "directory": "/work/linux_use/rk3566_capture_thread_project",
+        "file": "src/preview/jpeg_preview.c"
+    },
+    {
+        "arguments": [
+            "cc",
+            "-c",
+            "--sysroot=/work/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot",
+            "-Isrc",
+            "-DDEBUG",
+            "-DENABLE_HTTP_CONTROL",
+            "-DENABLE_JPEG_PREVIEW",
+            "-Wall",
+            "-Wextra",
+            "-pthread",
+            "-g3",
+            "-O0",
+            "-fno-omit-frame-pointer",
+            "-o",
+            "build/common/app_stats.o",
+            "src/common/app_stats.c"
+        ],
+        "directory": "/work/linux_use/rk3566_capture_thread_project",
+        "file": "src/common/app_stats.c"
+    },
+    {
+        "arguments": [
+            "cc",
+            "-c",
+            "--sysroot=/work/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot",
+            "-Isrc",
+            "-DDEBUG",
+            "-DENABLE_HTTP_CONTROL",
+            "-DENABLE_JPEG_PREVIEW",
+            "-Wall",
+            "-Wextra",
+            "-pthread",
+            "-g3",
+            "-O0",
+            "-fno-omit-frame-pointer",
+            "-o",
+            "build/server/http_control_server.o",
+            "src/server/http_control_server.c"
+        ],
+        "directory": "/work/linux_use/rk3566_capture_thread_project",
+        "file": "src/server/http_control_server.c"
+    },
+    {
+        "arguments": [
+            "cc",
+            "-c",
+            "--sysroot=/work/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot",
+            "-Isrc",
+            "-DDEBUG",
+            "-DENABLE_HTTP_CONTROL",
+            "-DENABLE_JPEG_PREVIEW",
+            "-Wall",
+            "-Wextra",
+            "-pthread",
+            "-g3",
+            "-O0",
+            "-fno-omit-frame-pointer",
+            "-o",
+            "build/common/system_metrics.o",
+            "src/common/system_metrics.c"
+        ],
+        "directory": "/work/linux_use/rk3566_capture_thread_project",
+        "file": "src/common/system_metrics.c"
+    },
+    {
+        "arguments": [
+            "cc",
+            "-c",
+            "--sysroot=/work/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot",
+            "-Isrc",
+            "-DDEBUG",
+            "-DENABLE_HTTP_CONTROL",
+            "-DENABLE_JPEG_PREVIEW",
+            "-Wall",
+            "-Wextra",
+            "-pthread",
+            "-g3",
+            "-O0",
+            "-fno-omit-frame-pointer",
+            "-o",
+            "build/app/main.o",
+            "src/app/main.c"
+        ],
+        "directory": "/work/linux_use/rk3566_capture_thread_project",
+        "file": "src/app/main.c"
+    },
+    {
+        "arguments": [
+            "cc",
+            "-c",
+            "--sysroot=/work/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot",
+            "-Isrc",
+            "-DDEBUG",
+            "-DENABLE_HTTP_CONTROL",
+            "-DENABLE_JPEG_PREVIEW",
+            "-Wall",
+            "-Wextra",
+            "-pthread",
+            "-g3",
+            "-O0",
+            "-fno-omit-frame-pointer",
+            "-o",
+            "build/server/http_control_page.o",
+            "src/server/http_control_page.c"
+        ],
+        "directory": "/work/linux_use/rk3566_capture_thread_project",
+        "file": "src/server/http_control_page.c"
+    },
+    {
+        "arguments": [
+            "cc",
+            "-c",
+            "--sysroot=/work/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot",
+            "-Isrc",
+            "-DDEBUG",
+            "-DENABLE_HTTP_CONTROL",
+            "-DENABLE_JPEG_PREVIEW",
+            "-Wall",
+            "-Wextra",
+            "-pthread",
+            "-g3",
+            "-O0",
+            "-fno-omit-frame-pointer",
+            "-o",
+            "build/streaming/udp_streamer.o",
+            "src/streaming/udp_streamer.c"
+        ],
+        "directory": "/work/linux_use/rk3566_capture_thread_project",
+        "file": "src/streaming/udp_streamer.c"
+    },
+    {
+        "arguments": [
+            "cc",
+            "-c",
+            "--sysroot=/work/linux/buildroot/output/rockchip_rk3566/host/aarch64-buildroot-linux-gnu/sysroot",
+            "-Isrc",
+            "-DDEBUG",
+            "-DENABLE_HTTP_CONTROL",
+            "-DENABLE_JPEG_PREVIEW",
+            "-Wall",
+            "-Wextra",
+            "-pthread",
+            "-g3",
+            "-O0",
+            "-fno-omit-frame-pointer",
+            "-o",
+            "build/recording/recording_catalog.o",
+            "src/recording/recording_catalog.c"
+        ],
+        "directory": "/work/linux_use/rk3566_capture_thread_project",
+        "file": "src/recording/recording_catalog.c"
     }
 ]

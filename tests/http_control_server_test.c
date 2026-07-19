@@ -15,6 +15,7 @@ static int stop_requests;
 static int restart_requests;
 static int disconnect_requests;
 static int directory_requests;
+static int eject_requests;
 static char disconnected_session[32];
 static app_stats_t *test_stats;
 static const char *test_record_directory = "/tmp";
@@ -123,6 +124,24 @@ static int set_record_directory(void *opaque, const char *target_id)
     return 0;
 }
 
+static int storage_snapshot(void *opaque, char *mount_point,
+                            size_t mount_point_size)
+{
+    (void)opaque;
+    snprintf(mount_point, mount_point_size, "/media/test-sd");
+    return 1;
+}
+
+static int eject_storage(void *opaque)
+{
+    app_stats_snapshot_t snapshot;
+    (void)opaque;
+    app_stats_snapshot(test_stats, &snapshot);
+    if (snapshot.recording_active) return HTTP_STORAGE_BUSY;
+    eject_requests++;
+    return 0;
+}
+
 static void request(int port, const char *request_text, const char *expected)
 {
     struct sockaddr_in addr = {0};
@@ -160,6 +179,8 @@ int main(void)
         .start_recording = start_recording,
         .stop_recording = stop_recording,
         .set_record_directory = set_record_directory,
+        .storage_snapshot = storage_snapshot,
+        .eject_storage = eject_storage,
         .restart_stream = restart_stream,
         .control_opaque = NULL,
         .clients_snapshot = clients_snapshot,
@@ -187,6 +208,8 @@ int main(void)
     request(18080, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"network_download_bytes_per_second\":");
     request(18080, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"network_upload_bytes_per_second\":");
     request(18080, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"format\": \"fragmented_mp4\"");
+    request(18080, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"storage\": {\"sd_mounted\": true");
+    request(18080, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"sd_mount_point\": \"/media/test-sd\"");
     request(18080, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"segment_duration_seconds\": 0");
     request(18080, "POST /control/record/directory/local HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", "\"directory\":\"./recordings\"");
     request(18080, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"directory\": \"./recordings\"");
@@ -224,7 +247,10 @@ int main(void)
     request(18080, "GET /snapshot.jpg?t=123 HTTP/1.1\r\nHost: localhost\r\n\r\n", "503 Service Unavailable");
     request(18080, "POST /control/idr HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", "\"control_idr_requests\":1");
     request(18080, "POST /control/record/start HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", "\"recording\":true");
+    request(18080, "POST /control/storage/eject HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", "409 Conflict");
     request(18080, "POST /control/record/stop HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", "\"recording\":false");
+    request(18080, "POST /control/storage/eject HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", "\"ejected\":true");
+    assert(eject_requests == 1);
     request(18080, "POST /control/stream/restart HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", "\"control_restart_requests\":1");
     request(18080, "GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n", "404 Not Found");
     request(18080, "POST /status HTTP/1.1\r\nHost: localhost\r\n\r\n", "405 Method Not Allowed");
