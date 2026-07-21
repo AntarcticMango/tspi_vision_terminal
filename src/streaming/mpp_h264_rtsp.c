@@ -102,15 +102,44 @@ static int mpp_h264_rtsp_take_restart_request(mpp_h264_rtsp_t *streamer)
 
 int mpp_h264_rtsp_record_start(mpp_h264_rtsp_t *streamer)
 {
+    int result;
     if (!streamer || !streamer->recorder.initialized) return -1;
-    if (h264_recorder_start(&streamer->recorder) < 0) return -1;
-    return mpp_h264_rtsp_request_idr(streamer);
+    pthread_mutex_lock(&streamer->record_mutex);
+#ifdef ENABLE_AUDIO_RECORDING
+    if (streamer->audio_enabled &&
+        audio_capture_start(&streamer->audio_capture) < 0) {
+        LOG_ERROR("mpp_h264_rtsp: audio capture cannot start\n");
+        pthread_mutex_unlock(&streamer->record_mutex);
+        return -1;
+    }
+#endif
+    result = h264_recorder_start(&streamer->recorder);
+    if (result == 0) result = mpp_h264_rtsp_request_idr(streamer);
+    if (result < 0) {
+#ifdef ENABLE_AUDIO_RECORDING
+        if (streamer->audio_enabled) {
+            (void)audio_capture_stop(&streamer->audio_capture);
+        }
+#endif
+        (void)h264_recorder_stop(&streamer->recorder);
+    }
+    pthread_mutex_unlock(&streamer->record_mutex);
+    return result;
 }
 
 int mpp_h264_rtsp_record_stop(mpp_h264_rtsp_t *streamer)
 {
+    int result;
     if (!streamer || !streamer->recorder.initialized) return -1;
-    return h264_recorder_stop(&streamer->recorder);
+    pthread_mutex_lock(&streamer->record_mutex);
+#ifdef ENABLE_AUDIO_RECORDING
+    if (streamer->audio_enabled) {
+        (void)audio_capture_stop(&streamer->audio_capture);
+    }
+#endif
+    result = h264_recorder_stop(&streamer->recorder);
+    pthread_mutex_unlock(&streamer->record_mutex);
+    return result;
 }
 
 void mpp_h264_rtsp_record_snapshot(mpp_h264_rtsp_t *streamer,
@@ -134,6 +163,42 @@ int mpp_h264_rtsp_set_storage_policy(mpp_h264_rtsp_t *streamer,
     return h264_recorder_set_storage_policy(&streamer->recorder, full_policy,
                                             minimum_free_bytes);
 }
+
+#ifdef ENABLE_AUDIO_RECORDING
+static int record_audio_packet(void *opaque, const void *data, size_t size,
+                               int64_t pts_us, uint32_t duration_samples)
+{
+    mpp_h264_rtsp_t *streamer = opaque;
+    return h264_recorder_push_audio(&streamer->recorder, data, size, pts_us,
+                                    duration_samples);
+}
+
+void mpp_h264_rtsp_audio_snapshot(mpp_h264_rtsp_t *streamer,
+                                  audio_capture_snapshot_t *snapshot)
+{
+    audio_capture_snapshot(streamer && streamer->audio_enabled
+                               ? &streamer->audio_capture : NULL,
+                           snapshot);
+}
+
+static void stop_recording_if_av_state_mismatched(
+    mpp_h264_rtsp_t *streamer)
+{
+    int recording_active;
+    int audio_running;
+    if (!streamer || !streamer->audio_enabled) return;
+    pthread_mutex_lock(&streamer->record_mutex);
+    recording_active = h264_recorder_is_active(&streamer->recorder);
+    audio_running = audio_capture_is_running(&streamer->audio_capture);
+    if (recording_active != audio_running) {
+        LOG_ERROR("mpp_h264_rtsp: audio/video recording state diverged; "
+                  "finalizing current recording\n");
+        (void)audio_capture_stop(&streamer->audio_capture);
+        (void)h264_recorder_stop(&streamer->recorder);
+    }
+    pthread_mutex_unlock(&streamer->record_mutex);
+}
+#endif
 
 /*
  * mpp_h264_rtsp_take_idr_request
@@ -514,6 +579,13 @@ int mpp_h264_rtsp_init(mpp_h264_rtsp_t *streamer,
         perror("mpp_h264_rtsp pthread_mutex_init idr");
         return -1;
     }
+    if (pthread_mutex_init(&streamer->record_mutex, NULL) == 0) {
+        streamer->record_mutex_initialized = 1;
+    } else {
+        perror("mpp_h264_rtsp pthread_mutex_init record");
+        mpp_h264_rtsp_deinit(streamer);
+        return -1;
+    }
 
     if (init_encoder(streamer) < 0) {
         mpp_h264_rtsp_deinit(streamer);
@@ -556,6 +628,47 @@ int mpp_h264_rtsp_init(mpp_h264_rtsp_t *streamer,
         .storage_validator = cfg->recording_storage_validator,
         .storage_validator_opaque = cfg->recording_storage_validator_opaque,
     };
+#ifdef ENABLE_AUDIO_RECORDING
+    if (cfg->audio_enabled) {
+        audio_capture_config_t audio_cfg = {
+            .device = cfg->audio_device ? cfg->audio_device
+                                        : "hw:CARD=Device,DEV=0",
+            .sample_rate = cfg->audio_sample_rate > 0
+                               ? cfg->audio_sample_rate : 48000,
+            .channels = cfg->audio_channels > 0 ? cfg->audio_channels : 1,
+            .bitrate = cfg->audio_bitrate > 0 ? cfg->audio_bitrate : 64000,
+            .packet_callback = record_audio_packet,
+            .packet_opaque = streamer,
+        };
+        size_t decoder_config_size = 0;
+        const uint8_t *decoder_config;
+        if (audio_capture_init(&streamer->audio_capture, &audio_cfg) < 0) {
+            free(extra_data);
+            LOG_ERROR("mpp_h264_rtsp: cannot initialize ALSA/FDK-AAC audio\n");
+            mpp_h264_rtsp_deinit(streamer);
+            return -1;
+        }
+        streamer->audio_enabled = 1;
+        decoder_config = audio_capture_decoder_config(
+            &streamer->audio_capture, &decoder_config_size);
+        recorder_cfg.audio.enabled = 1;
+        recorder_cfg.audio.sample_rate = audio_cfg.sample_rate;
+        recorder_cfg.audio.channels = audio_cfg.channels;
+        recorder_cfg.audio.bitrate = audio_cfg.bitrate;
+        recorder_cfg.audio.frame_length =
+            audio_capture_frame_length(&streamer->audio_capture);
+        if (!decoder_config || decoder_config_size == 0 ||
+            decoder_config_size >
+                sizeof(recorder_cfg.audio.decoder_config)) {
+            free(extra_data);
+            mpp_h264_rtsp_deinit(streamer);
+            return -1;
+        }
+        memcpy(recorder_cfg.audio.decoder_config, decoder_config,
+               decoder_config_size);
+        recorder_cfg.audio.decoder_config_size = decoder_config_size;
+    }
+#endif
     if (h264_recorder_init(&streamer->recorder, &recorder_cfg) < 0) {
         free(extra_data);
         LOG_ERROR("mpp_h264_rtsp: cannot initialize recording directory\n");
@@ -609,6 +722,7 @@ static int encode_one_packet(mpp_h264_rtsp_t *streamer)
     void *pos = mpp_packet_get_pos(packet);
     size_t len = mpp_packet_get_length(packet);
     MppMeta packet_meta = mpp_packet_get_meta(packet);
+    RK_S64 packet_pts = mpp_packet_get_pts(packet);
     RK_S32 output_intra = -1;
 
     if (packet_meta) {
@@ -629,7 +743,8 @@ static int encode_one_packet(mpp_h264_rtsp_t *streamer)
         }
 #endif
         rtsp_h264_server_send_h264(&streamer->rtsp_server, pos, len);
-        h264_recorder_push(&streamer->recorder, pos, len);
+        h264_recorder_push_video_timed(&streamer->recorder, pos, len,
+                                       (int64_t)packet_pts);
         if (h264_recorder_take_idr_request(&streamer->recorder)) {
             mpp_h264_rtsp_request_idr(streamer);
             LOG_INFO("mpp_h264_rtsp: IDR requested for next MP4 segment\n");
@@ -713,6 +828,10 @@ int mpp_h264_rtsp_send_frame(mpp_h264_rtsp_t *streamer,
         return -1;
     }
 
+#ifdef ENABLE_AUDIO_RECORDING
+    stop_recording_if_av_state_mismatched(streamer);
+#endif
+
     if (frame->pixelformat != V4L2_PIX_FMT_NV12) {
         LOG_ERROR("mpp_h264_rtsp: only NV12 input is supported\n");
         streamer->encode_errors++;
@@ -771,14 +890,18 @@ int mpp_h264_rtsp_send_frame(mpp_h264_rtsp_t *streamer,
     mpp_frame_set_fmt(mpp_frame, MPP_FMT_YUV420SP);
     mpp_frame_set_buffer(mpp_frame, frame_buffer);
     mpp_frame_set_pts(mpp_frame,
-                      (RK_S64)frame->timestamp.tv_sec * 1000000LL +
-                          (RK_S64)frame->timestamp.tv_usec);
+                      frame->monotonic_timestamp_us > 0
+                          ? (RK_S64)frame->monotonic_timestamp_us
+                          : (RK_S64)frame->timestamp.tv_sec * 1000000LL +
+                                (RK_S64)frame->timestamp.tv_usec);
 
     if (mpp_h264_rtsp_take_debug_frame(streamer)) {
         LOG_DEBUG("mpp_h264_rtsp: debug sending frame to encoder frames_in=%lu pts=%lld\n",
                 streamer->frames_in + 1,
-                (long long)((RK_S64)frame->timestamp.tv_sec * 1000000LL +
-                            (RK_S64)frame->timestamp.tv_usec));
+                (long long)(frame->monotonic_timestamp_us > 0
+                    ? frame->monotonic_timestamp_us
+                    : (int64_t)frame->timestamp.tv_sec * 1000000LL +
+                          frame->timestamp.tv_usec));
     }
 
     ret = streamer->mpi->encode_put_frame(streamer->ctx, mpp_frame);
@@ -812,11 +935,21 @@ void mpp_h264_rtsp_deinit(mpp_h264_rtsp_t *streamer)
     }
 
     rtsp_h264_server_deinit(&streamer->rtsp_server);
+#ifdef ENABLE_AUDIO_RECORDING
+    if (streamer->audio_enabled) {
+        audio_capture_deinit(&streamer->audio_capture);
+        streamer->audio_enabled = 0;
+    }
+#endif
     h264_recorder_deinit(&streamer->recorder);
 
     if (streamer->idr_mutex_initialized) {
         pthread_mutex_destroy(&streamer->idr_mutex);
         streamer->idr_mutex_initialized = 0;
+    }
+    if (streamer->record_mutex_initialized) {
+        pthread_mutex_destroy(&streamer->record_mutex);
+        streamer->record_mutex_initialized = 0;
     }
 
     deinit_encoder(streamer);

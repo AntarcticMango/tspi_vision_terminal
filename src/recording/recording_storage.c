@@ -268,14 +268,20 @@ static int load_device_info(const char *sys_path, const char *parent,
     if (!sys_path || !is_mmc_whole_name(parent) || !info) return -1;
     memset(info, 0, sizeof(*info));
     if (read_sys_attr(sys_path, parent, "device/type", info->card_type,
-                      sizeof(info->card_type)) < 0 ||
-        read_sys_attr(sys_path, parent, "removable", removable,
-                      sizeof(removable)) < 0) {
+                      sizeof(info->card_type)) < 0) {
         return -1;
     }
-    info->removable = strcmp(removable, "1") == 0;
-    info->is_external_sd = strcmp(info->card_type, "SD") == 0 &&
-                           info->removable;
+    /*
+     * Linux MMC block devices may intentionally expose removable=0 even for
+     * a hot-pluggable SD card because their block device disappears together
+     * with the media.  Keep the attribute for diagnostics, but use the MMC
+     * card type as the identity discriminator (SD versus the onboard MMC).
+     */
+    info->removable =
+        read_sys_attr(sys_path, parent, "removable", removable,
+                      sizeof(removable)) == 0 &&
+        strcmp(removable, "1") == 0;
+    info->is_external_sd = strcmp(info->card_type, "SD") == 0;
     (void)read_sys_attr(sys_path, parent, "device/cid", info->cid,
                         sizeof(info->cid));
     (void)read_sys_attr(sys_path, parent, "device/name", info->device_name,
@@ -393,7 +399,7 @@ static void log_storage_device(const char *operation, const char *result,
     LOG_INFO("storage: operation=%s result=%s block=%s partition=%s "
              "type=%s removable=%d cid=%s name=%s partlabel=%s "
              "partuuid=%s capacity=%llu mount=%s fs=%s writable=%d "
-             "reason=type_SD_and_removable_1\n",
+             "reason=card_type_SD\n",
              operation, result,
              info->block_device[0] ? info->block_device : "-",
              info->partition_device[0] ? info->partition_device : "-",
@@ -443,7 +449,7 @@ int storage_detect_external_sd_with_paths(storage_device_info_t *info,
     if (candidates == 0) return 0;
     if (candidates != 1) {
         LOG_ERROR("storage: refusing ambiguous SD detection: %d devices match "
-                  "type=SD removable=1\n", candidates);
+                  "type=SD\n", candidates);
         errno = EBUSY;
         return -1;
     }

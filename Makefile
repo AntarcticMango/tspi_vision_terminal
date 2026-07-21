@@ -26,6 +26,7 @@ OBJS := $(BUILD_DIR)/app/main.o \
 DEBUG ?= 0
 ENABLE_HTTP_CONTROL ?= 1
 ENABLE_JPEG_PREVIEW ?= 1
+ENABLE_AUDIO_RECORDING ?= 0
 
 CPPFLAGS += --sysroot=$(SYSROOT)
 CPPFLAGS += -Isrc
@@ -76,6 +77,16 @@ OBJS += $(BUILD_DIR)/streaming/mpp_h264_rtsp.o \
 LDLIBS += -lrockchip_mpp
 endif
 
+ifeq ($(ENABLE_AUDIO_RECORDING),1)
+ifneq ($(ENABLE_MPP_RTSP),1)
+$(error ENABLE_AUDIO_RECORDING=1 requires ENABLE_MPP_RTSP=1)
+endif
+CPPFLAGS += -DENABLE_AUDIO_RECORDING
+OBJS += $(BUILD_DIR)/audio/audio_capture.o \
+        $(BUILD_DIR)/audio/fdk_aac_encoder.o
+LDLIBS += -lasound -lfdk-aac
+endif
+
 DEPS := $(OBJS:.o=.d)
 
 # ── 顶层目标 ────────────────────────────────────────────────
@@ -105,6 +116,10 @@ $(BUILD_DIR)/streaming/%.o: src/streaming/%.c | $(BUILD_DIR)/streaming
 $(BUILD_DIR)/recording/%.o: src/recording/%.c | $(BUILD_DIR)/recording
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
 
+# audio/
+$(BUILD_DIR)/audio/%.o: src/audio/%.c | $(BUILD_DIR)/audio
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
+
 # preview/
 $(BUILD_DIR)/preview/%.o: src/preview/%.c | $(BUILD_DIR)/preview
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
@@ -117,18 +132,20 @@ $(BUILD_DIR)/server/%.o: src/server/%.c | $(BUILD_DIR)/server
 
 $(BUILD_DIR)/app $(BUILD_DIR)/capture $(BUILD_DIR)/common \
 $(BUILD_DIR)/streaming $(BUILD_DIR)/recording $(BUILD_DIR)/preview \
-$(BUILD_DIR)/server:
+$(BUILD_DIR)/server $(BUILD_DIR)/audio:
 	mkdir -p $@
 
 # ── 便捷目标 ────────────────────────────────────────────────
 
 debug:
 	$(MAKE) clean
-	$(MAKE) DEBUG=1 ENABLE_MPP_RTSP=$(ENABLE_MPP_RTSP)
+	$(MAKE) DEBUG=1 ENABLE_MPP_RTSP=$(ENABLE_MPP_RTSP) \
+		ENABLE_AUDIO_RECORDING=$(ENABLE_AUDIO_RECORDING)
 
 release:
 	$(MAKE) clean
-	$(MAKE) DEBUG=0 ENABLE_MPP_RTSP=$(ENABLE_MPP_RTSP)
+	$(MAKE) DEBUG=0 ENABLE_MPP_RTSP=$(ENABLE_MPP_RTSP) \
+		ENABLE_AUDIO_RECORDING=$(ENABLE_AUDIO_RECORDING)
 
 clean:
 	rm -rf $(BUILD_DIR)
@@ -142,6 +159,17 @@ $(BUILD_DIR)/tests/camera_controls_test: tests/camera_controls_test.c \
 
 test-camera-controls: $(BUILD_DIR)/tests/camera_controls_test
 	$(BUILD_DIR)/tests/camera_controls_test
+
+$(HOST_TEST_BUILD_DIR)/fmp4_muxer_test: tests/fmp4_muxer_test.c \
+        src/recording/fmp4_muxer.c src/recording/fmp4_muxer.h \
+        src/common/utils.c
+	mkdir -p $(HOST_TEST_BUILD_DIR)
+	$(HOST_CC) -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Werror -O0 -g3 \
+		-Isrc -Isrc/recording -o $@ tests/fmp4_muxer_test.c \
+		src/recording/fmp4_muxer.c src/common/utils.c
+
+test-fmp4: $(HOST_TEST_BUILD_DIR)/fmp4_muxer_test
+	$(HOST_TEST_BUILD_DIR)/fmp4_muxer_test
 
 $(HOST_TEST_BUILD_DIR)/recording_storage_test: tests/recording_storage_test.c \
         src/recording/recording_storage.c src/recording/recording_storage.h
@@ -175,6 +203,7 @@ print:
 	@echo "ENABLE_MPP_RTSP = $(ENABLE_MPP_RTSP)"
 	@echo "ENABLE_HTTP_CONTROL = $(ENABLE_HTTP_CONTROL)"
 	@echo "ENABLE_JPEG_PREVIEW = $(ENABLE_JPEG_PREVIEW)"
+	@echo "ENABLE_AUDIO_RECORDING = $(ENABLE_AUDIO_RECORDING)"
 	@echo "CPPFLAGS        = $(CPPFLAGS)"
 	@echo "CFLAGS          = $(CFLAGS)"
 	@echo "LDFLAGS         = $(LDFLAGS)"
@@ -183,5 +212,5 @@ print:
 
 -include $(DEPS)
 
-.PHONY: clean print debug release test-camera-controls test-recording-storage \
-	test-recording-hotplug test-storage
+.PHONY: clean print debug release test-camera-controls test-fmp4 \
+	test-recording-storage test-recording-hotplug test-storage

@@ -9,6 +9,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/select.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "common/logger.h"
@@ -367,6 +368,17 @@ static int copy_v4l2_frame(camera_context_t *ctx,
     }
     out_frame->sequence = buf->sequence;
     out_frame->timestamp = buf->timestamp;
+    if ((buf->flags & V4L2_BUF_FLAG_TIMESTAMP_MASK) ==
+        V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC) {
+        out_frame->monotonic_timestamp_us =
+            (int64_t)buf->timestamp.tv_sec * 1000000LL +
+            (int64_t)buf->timestamp.tv_usec;
+    } else {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        out_frame->monotonic_timestamp_us =
+            (int64_t)now.tv_sec * 1000000LL + now.tv_nsec / 1000;
+    }
 
     return 0;
 }

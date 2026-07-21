@@ -4,6 +4,9 @@
 #include "capture/frame_queue.h"
 #include "recording/h264_recorder.h"
 #include "streaming/rtsp_h264_server.h"
+#ifdef ENABLE_AUDIO_RECORDING
+#include "audio/audio_capture.h"
+#endif
 
 #include <stddef.h>
 #include <stdint.h>
@@ -37,6 +40,13 @@ typedef struct mpp_h264_rtsp_config {
     const char *record_dir;
     h264_recorder_storage_validator_fn recording_storage_validator;
     void *recording_storage_validator_opaque;
+#ifdef ENABLE_AUDIO_RECORDING
+    int audio_enabled;
+    const char *audio_device;
+    int audio_sample_rate;
+    int audio_channels;
+    int audio_bitrate;
+#endif
 } mpp_h264_rtsp_config_t;
 
 /*
@@ -68,8 +78,14 @@ typedef struct mpp_h264_rtsp {
     int idr_request_pending;
     int restart_request_pending;
     int idr_debug_frames_remaining;
+    pthread_mutex_t record_mutex;
+    int record_mutex_initialized;
     /* 将编码 packet 异步封装为分段 fragmented MP4 的录像器。 */
     h264_recorder_t recorder;
+#ifdef ENABLE_AUDIO_RECORDING
+    audio_capture_t audio_capture;
+    int audio_enabled;
+#endif
     /* 内置 RTSP/RTP H.264 发送器。 */
     rtsp_h264_server_t rtsp_server;
     /* 编码输入、输出包和错误统计。 */
@@ -102,6 +118,10 @@ int mpp_h264_rtsp_set_record_directory(mpp_h264_rtsp_t *streamer,
 int mpp_h264_rtsp_set_storage_policy(mpp_h264_rtsp_t *streamer,
                                      int full_policy,
                                      uint64_t minimum_free_bytes);
+#ifdef ENABLE_AUDIO_RECORDING
+void mpp_h264_rtsp_audio_snapshot(mpp_h264_rtsp_t *streamer,
+                                  audio_capture_snapshot_t *snapshot);
+#endif
 
 /* 释放 RTSP 服务、MPP 编码器配置和 buffer 池。 */
 void mpp_h264_rtsp_deinit(mpp_h264_rtsp_t *streamer);

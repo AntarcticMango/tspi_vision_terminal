@@ -132,6 +132,18 @@ static void sync_recording_stats(http_media_control_context_t *context)
                                snapshot.write_errors, snapshot.waiting_for_idr,
                                snapshot.segment_duration_seconds,
                                snapshot.directory, snapshot.current_path);
+#ifdef ENABLE_AUDIO_RECORDING
+    {
+        audio_capture_snapshot_t audio;
+        mpp_h264_rtsp_audio_snapshot(context->streamer, &audio);
+        app_stats_update_audio(
+            context->stats, audio.enabled, audio.connected, audio.capturing,
+            audio.sample_rate, audio.channels, audio.bitrate,
+            audio.pcm_frames, audio.aac_packets, audio.aac_bytes,
+            audio.xruns, audio.read_errors, audio.encode_errors,
+            audio.device, audio.last_error);
+    }
+#endif
 }
 
 static int http_request_idr(void *opaque)
@@ -320,6 +332,11 @@ static void usage(const char *prog)
     fprintf(stderr, "  --rtsp-bitrate <bps>       H.264 bitrate, default 4000000\n");
     fprintf(stderr, "  --http-port <port>         HTTP control port, default 8080\n");
     fprintf(stderr, "  --record-dir <directory>   MP4 directory; default auto uses verified external SD only\n");
+    fprintf(stderr, "  --audio                    Record AAC-LC audio from an ALSA capture device\n");
+    fprintf(stderr, "  --audio-device <name>      ALSA device, default hw:CARD=Device,DEV=0\n");
+    fprintf(stderr, "  --audio-rate <hz>          Audio sample rate, default 48000\n");
+    fprintf(stderr, "  --audio-channels <count>   Audio channels, currently mono only\n");
+    fprintf(stderr, "  --audio-bitrate <bps>      AAC bitrate, default 64000\n");
     fprintf(stderr, "  --camera-control-device <device>  V4L2 control node; defaults to capture device\n");
     fprintf(stderr, "  --exposure-mode <auto|manual>     Exposure mode\n");
     fprintf(stderr, "  --exposure <value>                 Manual exposure value in driver units\n");
@@ -363,6 +380,11 @@ typedef struct app_config {
     /* HTTP 状态与控制服务监听端口；编译启用时默认监听 8080。 */
     int http_port;
     const char *record_dir;
+    int audio_requested;
+    const char *audio_device;
+    int audio_rate;
+    int audio_channels;
+    int audio_bitrate;
 } app_config_t;
 
 /*
@@ -387,6 +409,10 @@ static void app_config_set_defaults(app_config_t *cfg)
     cfg->rtsp_path = "live";
     cfg->http_port = 8080;
     cfg->record_dir = NULL;
+    cfg->audio_device = "hw:CARD=Device,DEV=0";
+    cfg->audio_rate = 48000;
+    cfg->audio_channels = 1;
+    cfg->audio_bitrate = 64000;
 }
 
 static int parse_camera_control_mode(const char *value,
@@ -559,6 +585,35 @@ static int parse_named_options(app_config_t *cfg, int argc, char *argv[], int st
             }
             cfg->record_dir = argv[i + 1];
             i += 2;
+        } else if (strcmp(argv[i], "--audio") == 0) {
+            cfg->audio_requested = 1;
+            i++;
+        } else if (strcmp(argv[i], "--audio-device") == 0) {
+            if (i + 1 >= argc || !argv[i + 1][0]) return -1;
+            cfg->audio_device = argv[i + 1];
+            cfg->audio_requested = 1;
+            i += 2;
+        } else if (strcmp(argv[i], "--audio-rate") == 0) {
+            if (i + 1 >= argc ||
+                parse_positive_int(argv[i + 1], &cfg->audio_rate) < 0) {
+                return -1;
+            }
+            cfg->audio_requested = 1;
+            i += 2;
+        } else if (strcmp(argv[i], "--audio-channels") == 0) {
+            if (i + 1 >= argc ||
+                parse_positive_int(argv[i + 1], &cfg->audio_channels) < 0) {
+                return -1;
+            }
+            cfg->audio_requested = 1;
+            i += 2;
+        } else if (strcmp(argv[i], "--audio-bitrate") == 0) {
+            if (i + 1 >= argc ||
+                parse_positive_int(argv[i + 1], &cfg->audio_bitrate) < 0) {
+                return -1;
+            }
+            cfg->audio_requested = 1;
+            i += 2;
         } else if (strcmp(argv[i], "--camera-control-device") == 0) {
             if (i + 1 >= argc) return -1;
             cfg->camera_control_device = argv[i + 1];
@@ -701,6 +756,8 @@ static int parse_args(int argc, char *argv[], app_config_t *cfg)
     }
 
     if (parse_named_options(cfg, argc, argv, index) < 0) return -1;
+    if (cfg->audio_channels != 1 || cfg->audio_rate < 8000 ||
+        cfg->audio_rate > 65535) return -1;
     return normalize_camera_control_profile(&cfg->camera_control_profile);
 }
 
@@ -773,6 +830,17 @@ int main(int argc, char *argv[])
     (void)args.rtsp_path;
     (void)args.record_dir;
 #endif
+
+#ifndef ENABLE_AUDIO_RECORDING
+    if (args.audio_requested) {
+        LOG_ERROR("error: audio recording is not built. Rebuild with: make ENABLE_MPP_RTSP=1 ENABLE_AUDIO_RECORDING=1\n");
+        return -1;
+    }
+#endif
+    if (args.audio_requested && !args.rtsp_requested) {
+        LOG_ERROR("error: --audio currently requires --rtsp for MPP H.264 encoding\n");
+        return -1;
+    }
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
@@ -922,6 +990,13 @@ int main(int argc, char *argv[])
             .record_dir = args.record_dir,
             .recording_storage_validator = validate_pinned_recording_storage,
             .recording_storage_validator_opaque = NULL,
+#ifdef ENABLE_AUDIO_RECORDING
+            .audio_enabled = args.audio_requested,
+            .audio_device = args.audio_device,
+            .audio_sample_rate = args.audio_rate,
+            .audio_channels = args.audio_channels,
+            .audio_bitrate = args.audio_bitrate,
+#endif
         };
 
         if (mpp_h264_rtsp_init(&rtsp_streamer, &rtsp_cfg) < 0) {

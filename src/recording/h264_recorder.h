@@ -9,7 +9,7 @@
 #include "recording/fmp4_muxer.h"
 
 #define H264_RECORDER_PATH_MAX 512
-#define H264_RECORDER_QUEUE_CAPACITY 64
+#define H264_RECORDER_QUEUE_CAPACITY 256
 #define H264_RECORDER_BUSY (-2)
 #define H264_RECORDER_SPACE_STOPPED (-3)
 #define H264_RECORDER_STORAGE_LOST (-4)
@@ -31,14 +31,24 @@ typedef struct h264_recorder_config {
     int segment_duration_seconds;
     const void *codec_extra_data;
     size_t codec_extra_data_size;
+    /* 可选 AAC-LC 音轨；decoder_config 是 AudioSpecificConfig。 */
+    fmp4_audio_config_t audio;
     /* 可选。开始、创建新分段及录像期间周期调用；负值会 fail closed。 */
     h264_recorder_storage_validator_fn storage_validator;
     void *storage_validator_opaque;
 } h264_recorder_config_t;
 
+typedef enum h264_record_media_type {
+    H264_RECORD_MEDIA_VIDEO = 1,
+    H264_RECORD_MEDIA_AUDIO = 2,
+} h264_record_media_type_t;
+
 typedef struct h264_record_packet {
     uint8_t *data;
     size_t size;
+    h264_record_media_type_t media_type;
+    int64_t pts_us;
+    uint32_t duration_samples;
 } h264_record_packet_t;
 
 typedef struct h264_recorder_snapshot {
@@ -46,6 +56,7 @@ typedef struct h264_recorder_snapshot {
     unsigned long bytes_written;
     unsigned long packets_written;
     unsigned long packets_dropped;
+    unsigned long audio_packets_written;
     unsigned long files_completed;
     unsigned long write_errors;
     int waiting_for_idr;
@@ -86,8 +97,10 @@ typedef struct h264_recorder {
     h264_recorder_storage_validator_fn storage_validator;
     void *storage_validator_opaque;
     uint64_t segment_frames;
+    int64_t segment_start_pts_us;
     unsigned long segment_sequence;
     fmp4_parameter_sets_t parameter_sets;
+    fmp4_audio_config_t audio;
     fmp4_muxer_t muxer;
     char directory[H264_RECORDER_PATH_MAX];
     char current_path[H264_RECORDER_PATH_MAX];
@@ -99,6 +112,7 @@ typedef struct h264_recorder {
     unsigned long bytes_written;
     unsigned long packets_written;
     unsigned long packets_dropped;
+    unsigned long audio_packets_written;
     unsigned long files_completed;
     unsigned long write_errors;
 } h264_recorder_t;
@@ -115,6 +129,14 @@ int h264_recorder_set_storage_policy(h264_recorder_t *recorder,
                                      int full_policy,
                                      uint64_t minimum_free_bytes);
 int h264_recorder_push(h264_recorder_t *recorder, const void *data, size_t size);
+/* 带单调时钟 PTS 的视频入口；pts_us < 0 时兼容旧的固定 FPS 时间轴。 */
+int h264_recorder_push_video_timed(h264_recorder_t *recorder,
+                                   const void *data, size_t size,
+                                   int64_t pts_us);
+/* AAC raw access unit 入口，不得包含 ADTS。 */
+int h264_recorder_push_audio(h264_recorder_t *recorder,
+                             const void *data, size_t size,
+                             int64_t pts_us, uint32_t duration_samples);
 /* 由媒体线程消费自动分段产生的 IDR 请求。 */
 int h264_recorder_take_idr_request(h264_recorder_t *recorder);
 int h264_recorder_is_active(h264_recorder_t *recorder);

@@ -38,7 +38,8 @@ typedef struct recording_storage_guard {
     { .mutex = PTHREAD_MUTEX_INITIALIZER }
 
 /*
- * 只识别 sysfs 中同时满足 type=SD、removable=1 的 MMC 设备。
+ * 只识别 sysfs 中 type=SD 的 MMC 设备；removable 仅作为诊断字段，因为
+ * 部分 Linux MMC 驱动会对可热插拔 SD 固定报告 removable=0。
  * 返回 1=检测到唯一外置 SD，0=未检测到，负值=歧义或 I/O/参数错误。
  * 没有分区时仍可返回 1，但 partition_device 为空，绝不会自动格式化。
  */

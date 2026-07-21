@@ -113,6 +113,39 @@ void app_stats_update_recording(app_stats_t *stats,
     pthread_mutex_unlock(&stats->mutex);
 }
 
+void app_stats_update_audio(app_stats_t *stats,
+                            int enabled, int connected, int capturing,
+                            int sample_rate, int channels, int bitrate,
+                            unsigned long pcm_frames,
+                            unsigned long aac_packets,
+                            unsigned long aac_bytes,
+                            unsigned long xruns,
+                            unsigned long read_errors,
+                            unsigned long encode_errors,
+                            const char *device,
+                            const char *last_error)
+{
+    pthread_mutex_lock(&stats->mutex);
+    stats->values.audio_enabled = enabled;
+    stats->values.audio_connected = connected;
+    stats->values.audio_capturing = capturing;
+    stats->values.audio_sample_rate = sample_rate;
+    stats->values.audio_channels = channels;
+    stats->values.audio_bitrate = bitrate;
+    stats->values.audio_pcm_frames = pcm_frames;
+    stats->values.audio_aac_packets = aac_packets;
+    stats->values.audio_aac_bytes = aac_bytes;
+    stats->values.audio_xruns = xruns;
+    stats->values.audio_read_errors = read_errors;
+    stats->values.audio_encode_errors = encode_errors;
+    snprintf(stats->values.audio_device,
+             sizeof(stats->values.audio_device), "%s", device ? device : "");
+    snprintf(stats->values.audio_last_error,
+             sizeof(stats->values.audio_last_error), "%s",
+             last_error ? last_error : "");
+    pthread_mutex_unlock(&stats->mutex);
+}
+
 void app_stats_update_preview(app_stats_t *stats,
                               int enabled,
                               unsigned long frames,

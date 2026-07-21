@@ -39,6 +39,8 @@ typedef struct video_frame {
     uint32_t sequence;
     /* 驱动提供的采集时间戳。 */
     struct timeval timestamp;
+    /* 归一化后的 CLOCK_MONOTONIC 时间，供音视频同步和编码 PTS 使用。 */
+    int64_t monotonic_timestamp_us;
 } video_frame_t;
 
 /*

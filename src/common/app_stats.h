@@ -33,6 +33,20 @@ typedef struct app_stats_snapshot {
     int recording_segment_duration_seconds;
     char recording_directory[APP_STATS_PATH_MAX];
     char recording_path[APP_STATS_PATH_MAX];
+    int audio_enabled;
+    int audio_connected;
+    int audio_capturing;
+    int audio_sample_rate;
+    int audio_channels;
+    int audio_bitrate;
+    unsigned long audio_pcm_frames;
+    unsigned long audio_aac_packets;
+    unsigned long audio_aac_bytes;
+    unsigned long audio_xruns;
+    unsigned long audio_read_errors;
+    unsigned long audio_encode_errors;
+    char audio_device[128];
+    char audio_last_error[128];
     int preview_enabled;
     unsigned long preview_frames;
     unsigned long preview_errors;
@@ -84,6 +98,17 @@ void app_stats_update_recording(app_stats_t *stats,
                                 int segment_duration_seconds,
                                 const char *directory,
                                 const char *path);
+void app_stats_update_audio(app_stats_t *stats,
+                            int enabled, int connected, int capturing,
+                            int sample_rate, int channels, int bitrate,
+                            unsigned long pcm_frames,
+                            unsigned long aac_packets,
+                            unsigned long aac_bytes,
+                            unsigned long xruns,
+                            unsigned long read_errors,
+                            unsigned long encode_errors,
+                            const char *device,
+                            const char *last_error);
 /* 更新 JPEG 预览状态；快照时 age_ms 会继续随单调时钟增长。 */
 void app_stats_update_preview(app_stats_t *stats,
                               int enabled,

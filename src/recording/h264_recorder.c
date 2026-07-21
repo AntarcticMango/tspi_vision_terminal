@@ -96,7 +96,7 @@ static void sync_directory_best_effort(const char *directory)
     close(fd);
 }
 
-static int open_segment(h264_recorder_t *recorder)
+static int open_segment(h264_recorder_t *recorder, int64_t origin_pts_us)
 {
     struct timespec ts;
     struct tm tm_value;
@@ -106,6 +106,7 @@ static int open_segment(h264_recorder_t *recorder)
     char temporary_path[H264_RECORDER_PATH_MAX];
     unsigned long sequence;
     uint64_t header_bytes;
+    fmp4_muxer_config_t muxer_config;
 
     pthread_mutex_lock(&recorder->mutex);
     snprintf(directory, sizeof(directory), "%s", recorder->directory);
@@ -133,9 +134,15 @@ static int open_segment(h264_recorder_t *recorder)
     }
     if (!current_path[0]) return -1;
 
-    if (fmp4_muxer_open(&recorder->muxer, temporary_path,
-                        recorder->width, recorder->height, recorder->fps,
-                        &recorder->parameter_sets) < 0) {
+    memset(&muxer_config, 0, sizeof(muxer_config));
+    muxer_config.width = recorder->width;
+    muxer_config.height = recorder->height;
+    muxer_config.fps = recorder->fps;
+    muxer_config.timeline_origin_us = origin_pts_us;
+    muxer_config.parameter_sets = &recorder->parameter_sets;
+    muxer_config.audio = recorder->audio.enabled ? &recorder->audio : NULL;
+    if (fmp4_muxer_open_av(&recorder->muxer, temporary_path,
+                           &muxer_config) < 0) {
         return -1;
     }
     sync_directory_best_effort(directory);
@@ -147,6 +154,7 @@ static int open_segment(h264_recorder_t *recorder)
              temporary_path);
     recorder->bytes_written += (unsigned long)header_bytes;
     recorder->segment_frames = 0;
+    recorder->segment_start_pts_us = origin_pts_us;
     recorder->waiting_for_idr = 0;
     pthread_mutex_unlock(&recorder->mutex);
     LOG_INFO("h264_recorder: MP4 segment started %s\n", current_path);
@@ -196,6 +204,23 @@ static int write_packet(h264_recorder_t *recorder,
 
     write_result = check_storage_space(recorder);
     if (write_result < 0) return write_result;
+    if (packet->media_type == H264_RECORD_MEDIA_AUDIO) {
+        if (!recorder->audio.enabled || !recorder->muxer.file) return 0;
+        before = recorder->muxer.bytes_written;
+        write_result = fmp4_muxer_write_aac_sample(
+            &recorder->muxer, packet->data, packet->size, packet->pts_us,
+            packet->duration_samples);
+        if (write_result < 0) return -1;
+        if (write_result > 0) return 0;
+        after = recorder->muxer.bytes_written;
+        pthread_mutex_lock(&recorder->mutex);
+        recorder->bytes_written += (unsigned long)(after - before);
+        recorder->packets_written++;
+        recorder->audio_packets_written++;
+        pthread_mutex_unlock(&recorder->mutex);
+        return 0;
+    }
+    if (packet->media_type != H264_RECORD_MEDIA_VIDEO) return -1;
     if (fmp4_parameter_sets_update(&recorder->parameter_sets,
                                    packet->data, packet->size,
                                    &contains_idr) < 0) {
@@ -204,7 +229,8 @@ static int write_packet(h264_recorder_t *recorder,
     if (recorder->write_failed) return -1;
 
     if (recorder->muxer.file && recorder->rotate_pending && contains_idr) {
-        if (complete_segment(recorder) < 0 || open_segment(recorder) < 0) {
+        if (complete_segment(recorder) < 0 ||
+            open_segment(recorder, packet->pts_us) < 0) {
             return -1;
         }
         pthread_mutex_lock(&recorder->mutex);
@@ -213,15 +239,15 @@ static int write_packet(h264_recorder_t *recorder,
     } else if (!recorder->muxer.file) {
         if (!contains_idr) return 0;
         if (!fmp4_parameter_sets_ready(&recorder->parameter_sets) ||
-            open_segment(recorder) < 0) {
+            open_segment(recorder, packet->pts_us) < 0) {
             return -1;
         }
     }
 
     before = recorder->muxer.bytes_written;
-    write_result = fmp4_muxer_write_annexb_sample(&recorder->muxer,
-                                                  packet->data, packet->size,
-                                                  contains_idr);
+    write_result = fmp4_muxer_write_annexb_sample_timed(
+        &recorder->muxer, packet->data, packet->size, contains_idr,
+        packet->pts_us);
     if (write_result < 0) return -1;
     if (write_result > 0) return 0;
     if (contains_idr && fmp4_muxer_flush(&recorder->muxer) < 0) return -1;
@@ -233,7 +259,12 @@ static int write_packet(h264_recorder_t *recorder,
     recorder->segment_frames++;
     limit_frames = (uint64_t)recorder->segment_duration_seconds *
                    (uint64_t)recorder->fps;
-    if (!recorder->rotate_pending && recorder->segment_frames >= limit_frames) {
+    if (!recorder->rotate_pending &&
+        ((packet->pts_us >= 0 && recorder->segment_start_pts_us >= 0 &&
+          packet->pts_us - recorder->segment_start_pts_us >=
+              (int64_t)recorder->segment_duration_seconds * 1000000LL) ||
+         ((packet->pts_us < 0 || recorder->segment_start_pts_us < 0) &&
+          recorder->segment_frames >= limit_frames))) {
         recorder->rotate_pending = 1;
         recorder->idr_request_pending = 1;
     }
@@ -317,6 +348,15 @@ int h264_recorder_init(h264_recorder_t *recorder,
     recorder->full_policy = H264_RECORDER_FULL_STOP;
     recorder->storage_validator = config->storage_validator;
     recorder->storage_validator_opaque = config->storage_validator_opaque;
+    recorder->audio = config->audio;
+    if (recorder->audio.enabled &&
+        (recorder->audio.sample_rate <= 0 || recorder->audio.channels <= 0 ||
+         recorder->audio.bitrate <= 0 || recorder->audio.frame_length == 0 ||
+         recorder->audio.decoder_config_size == 0 ||
+         recorder->audio.decoder_config_size >
+             sizeof(recorder->audio.decoder_config))) {
+        return -1;
+    }
     if (statvfs(config->directory, &fs) == 0) {
         recorder->minimum_free_bytes =
             ((uint64_t)fs.f_blocks * (uint64_t)fs.f_frsize) / 10U;
@@ -381,6 +421,7 @@ int h264_recorder_start(h264_recorder_t *recorder)
     recorder->stopped_by_space = 0;
     recorder->last_space_check = 0;
     recorder->segment_frames = 0;
+    recorder->segment_start_pts_us = -1;
     recorder->current_path[0] = '\0';
     recorder->temporary_path[0] = '\0';
     pthread_mutex_unlock(&recorder->mutex);
@@ -465,7 +506,11 @@ int h264_recorder_set_storage_policy(h264_recorder_t *recorder,
     return 0;
 }
 
-int h264_recorder_push(h264_recorder_t *recorder, const void *data, size_t size)
+static int h264_recorder_push_packet(h264_recorder_t *recorder,
+                                     h264_record_media_type_t media_type,
+                                     const void *data, size_t size,
+                                     int64_t pts_us,
+                                     uint32_t duration_samples)
 {
     uint8_t *copy;
     if (!recorder || !data || size == 0 || !recorder->initialized) return -1;
@@ -488,11 +533,38 @@ int h264_recorder_push(h264_recorder_t *recorder, const void *data, size_t size)
     memcpy(copy, data, size);
     recorder->queue[recorder->tail].data = copy;
     recorder->queue[recorder->tail].size = size;
+    recorder->queue[recorder->tail].media_type = media_type;
+    recorder->queue[recorder->tail].pts_us = pts_us;
+    recorder->queue[recorder->tail].duration_samples = duration_samples;
     recorder->tail = (recorder->tail + 1) % H264_RECORDER_QUEUE_CAPACITY;
     recorder->count++;
     pthread_cond_signal(&recorder->not_empty);
     pthread_mutex_unlock(&recorder->mutex);
     return 0;
+}
+
+int h264_recorder_push(h264_recorder_t *recorder, const void *data, size_t size)
+{
+    return h264_recorder_push_video_timed(recorder, data, size, -1);
+}
+
+int h264_recorder_push_video_timed(h264_recorder_t *recorder,
+                                   const void *data, size_t size,
+                                   int64_t pts_us)
+{
+    return h264_recorder_push_packet(recorder, H264_RECORD_MEDIA_VIDEO,
+                                     data, size, pts_us, 0);
+}
+
+int h264_recorder_push_audio(h264_recorder_t *recorder,
+                             const void *data, size_t size,
+                             int64_t pts_us, uint32_t duration_samples)
+{
+    if (!recorder || !recorder->audio.enabled || pts_us < 0 ||
+        duration_samples == 0) return -1;
+    return h264_recorder_push_packet(recorder, H264_RECORD_MEDIA_AUDIO,
+                                     data, size, pts_us,
+                                     duration_samples);
 }
 
 int h264_recorder_take_idr_request(h264_recorder_t *recorder)
@@ -527,6 +599,7 @@ void h264_recorder_snapshot(h264_recorder_t *recorder,
     snapshot->bytes_written = recorder->bytes_written;
     snapshot->packets_written = recorder->packets_written;
     snapshot->packets_dropped = recorder->packets_dropped;
+    snapshot->audio_packets_written = recorder->audio_packets_written;
     snapshot->files_completed = recorder->files_completed;
     snapshot->write_errors = recorder->write_errors;
     snapshot->waiting_for_idr = recorder->waiting_for_idr;

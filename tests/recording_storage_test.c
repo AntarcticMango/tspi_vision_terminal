@@ -194,7 +194,7 @@ int main(void)
              sd_mount);
     write_text(mountinfo, contents);
 
-    /* 正常编号：只有 type=SD 且 removable=1 的 mmcblk1 可被选择。 */
+    /* 正常编号：只有 type=SD 的 mmcblk1 可被选择。 */
     assert(recording_storage_resolve_with_paths(
                "sdcard", mountinfo, sys_class,
                directory, sizeof(directory)) == 0);
@@ -264,11 +264,28 @@ int main(void)
     assert(storage_detect_external_sd_with_paths(
                &info, mountinfo, sys_class) == 0);
 
-    /* removable=0 的所谓 SD fail closed，不再接受 RK356X 挂载名猜测。 */
+    /* Rockchip MMC 内核会让可热插拔 SD 报 removable=0，仍按 type=SD 识别。 */
     set_mmc_identity(sys_class, "mmcblk1", "SD\n", "0\n");
     assert(recording_storage_resolve_with_paths(
                "sdcard", mountinfo, sys_class,
-               directory, sizeof(directory)) == RECORDING_STORAGE_UNAVAILABLE);
+               directory, sizeof(directory)) == 0);
+    assert(strcmp(directory, expected) == 0);
+    assert(storage_detect_external_sd_with_paths(
+               &info, mountinfo, sys_class) == 1);
+    assert(info.is_external_sd && !info.removable);
+
+    /* removable 节点只是诊断信息；节点缺失也不能否定 type=SD。 */
+    {
+        char block[512];
+        char removable_path[512];
+        join_path(block, sizeof(block), sys_class, "mmcblk1");
+        join_path(removable_path, sizeof(removable_path), block, "removable");
+        assert(unlink(removable_path) == 0);
+        assert(recording_storage_resolve_with_paths(
+                   "sdcard", mountinfo, sys_class,
+                   directory, sizeof(directory)) == 0);
+        write_text(removable_path, "0\n");
+    }
 
     /* 编号反转：外置 SD 为 mmcblk0 时仍按 sysfs 身份识别。 */
     set_mmc_identity(sys_class, "mmcblk0", "SD\n", "1\n");
@@ -324,7 +341,7 @@ int main(void)
     assert(recording_storage_validate_directory_with_paths(
                expected, mountinfo, sys_class) == RECORDING_STORAGE_UNAVAILABLE);
 
-    /* 系统分区标签保护列表：即使位于 removable SD 也拒绝普通业务。 */
+    /* 系统分区标签保护列表：即使位于外置 SD 也拒绝普通业务。 */
     for (size_t i = 0; i < sizeof(protected_labels) /
                             sizeof(protected_labels[0]); i++) {
         set_partlabel(sys_class, "mmcblk1p1", protected_labels[i]);

@@ -9,6 +9,7 @@
 | 功能 | 状态 | 说明 |
 | --- | --- | --- |
 | V4L2 摄像头采集 | 已实现 | 使用 `V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE`，默认请求 NV12 |
+| V4L2 图像控制 | 已实现 | 独立 control node，支持自动/手动曝光、增益、白平衡及能力查询 |
 | mmap buffer 管理 | 已实现 | 申请、映射、DQBUF、QBUF、STREAMON、STREAMOFF |
 | 采集线程 | 已实现 | 后台线程持续取帧，避免阻塞主线程 |
 | 帧队列 | 已实现 | 固定容量环形队列，线程安全，满队列时丢弃最旧帧 |
@@ -17,7 +18,8 @@
 | MPP H.264 编码 | 可选实现 | 将 NV12 输入送入 Rockchip MPP 编码为 H.264 |
 | RTSP 推流 | 可选实现 | 内置轻量 RTSP server，发送 H.264 over RTP，跟踪在线与播放客户端 |
 | Web 状态与控制 | 已实现 | 浏览器控制台、`GET /status` 查询 JSON、CPU/内存/网络监控和推流控制 |
-| 分段 MP4 录像 | 已实现 | fragmented MP4、10分钟分段、SD 卡优先、网页播放/下载/删除和异常恢复 |
+| 分段 MP4 录像 | 已实现 | fragmented MP4、10分钟分段、严格验证外置 SD、网页播放/下载/删除和异常恢复 |
+| USB 麦克风录音 | 可选实现 | ALSA 采集、FDK-AAC 编码，与 H.264 写入同一个双轨 fragmented MP4 |
 | JPEG 网页预览 | 已实现 | 最新帧覆盖、独立 JPEG 线程、`GET /snapshot.jpg` 和浏览器定时刷新 |
 | 优雅退出 | 已实现 | 支持 `SIGINT` / `SIGTERM`，退出时释放采集、队列和推流资源 |
 
@@ -49,6 +51,7 @@
 核心模块：
 
 - `camera_capture.*`：V4L2 摄像头初始化、格式设置、buffer 映射、采集线程。
+- `camera_controls.*`：独立打开 video/subdev 控制节点，查询并设置曝光、增益和白平衡，不依赖帧队列或码流。
 - `frame_queue.*`：线程安全帧队列，连接采集线程和主线程。
 - `udp_streamer.*`：原始帧 UDP 分片发送。
 - `mpp_h264_rtsp.*`：Rockchip MPP H.264 编码与 RTSP server 对接。
@@ -58,7 +61,9 @@
 - `http_control_page.*`：编译进程序的离线 Web 控制台，不需要额外部署网页文件。
 - `system_metrics.*`：读取 `/proc/stat` 和 `/proc/meminfo`，提供 CPU 与内存资源快照。
 - `h264_recorder.*`：异步接收编码 packet，在 IDR 边界生成和切换 fragmented MP4 片段。
-- `fmp4_muxer.*`：将 Annex-B H.264 转为 AVC length-prefix sample，写入 `ftyp/moov` 和逐帧 `moof/mdat`。
+- `fmp4_muxer.*`：将 Annex-B H.264 与 raw AAC access unit 写入双轨 fragmented MP4。
+- `audio_capture.*`：从 ALSA capture device 采集 S16_LE PCM，并维护单调时钟音频时间戳。
+- `fdk_aac_encoder.*`：将 PCM 编码为 AAC-LC，并提供 MP4 `esds` 所需的 AudioSpecificConfig。
 - `recording_storage.*`：识别受控录像位置，并验证 SD 卡或 userdata 仍处于可写挂载状态。
 - `recording_catalog.*`：安全扫描录像目录，提供文件打开、删除和异常 MP4 截断恢复。
 - `preview_frame_store.*`：容量为 1 的最新帧存储，预览来不及处理时覆盖旧帧。
@@ -127,6 +132,7 @@ make
 ```text
 main.o
 camera_capture.o
+camera_controls.o
 frame_queue.o
 udp_streamer.o
 app_stats.o
@@ -151,6 +157,14 @@ HTTP 控制面默认开启；如需裁剪可使用 `make ENABLE_HTTP_CONTROL=0`�
 ```bash
 make ENABLE_MPP_RTSP=1
 ```
+
+启用 USB 麦克风双轨录像（需要 Buildroot 中的 `alsa-lib` 和 `fdk-aac`）：
+
+```bash
+make ENABLE_MPP_RTSP=1 ENABLE_AUDIO_RECORDING=1
+```
+
+完整依赖、运行和验证步骤见 [AUDIO_RECORDING.md](AUDIO_RECORDING.md)。
 
 启用后额外编译：
 
@@ -197,6 +211,28 @@ make clean
 | UDP 原始帧推流 | `./rk_capture_demo /dev/video0 1280 720 30 --udp 192.168.1.10 5000` |
 | RTSP H.264 推流 | `./rk_capture_demo /dev/video0 1280 720 30 --rtsp` |
 | 同时启用 UDP 和 RTSP | `./rk_capture_demo /dev/video0 1280 720 30 --udp 192.168.1.10 5000 --rtsp` |
+| 手动曝光和增益 | `./rk_capture_demo /dev/video0 1280 720 30 --exposure 200 --gain 32` |
+| 独立 sensor 控制节点 | `./rk_capture_demo /dev/video0 1280 720 30 --camera-control-device /dev/v4l-subdev2` |
+
+摄像头控制参数使用驱动原始单位，并在启动时按驱动返回的
+`minimum/maximum/step` 校验：
+
+```text
+--camera-control-device <device>
+--exposure-mode auto|manual
+--exposure <value>
+--gain-mode auto|manual
+--gain <value>
+--wb-mode auto|manual
+--wb-temperature <value>
+--red-balance <value>
+--blue-balance <value>
+```
+
+只指定数值会自动切换到手动模式；`auto` 模式与手动数值同时出现会被拒绝。
+白平衡可使用色温，或同时指定红/蓝平衡，两种手动方式不能混用。
+未显式指定的控制保持驱动默认值。默认控制节点与采集节点相同，但使用独立 fd；
+RKISP 将控制暴露在 subdev 时可通过 `--camera-control-device` 指定。
 
 HTTP 默认监听 `8080`，可通过 `--http-port` 修改：
 
@@ -205,6 +241,13 @@ HTTP 默认监听 `8080`，可通过 `--http-port` 修改：
 curl http://<board-ip>:8080/status
 curl http://<board-ip>:8080/clients
 curl http://<board-ip>:8080/snapshot.jpg --output snapshot.jpg
+curl http://<board-ip>:8080/camera/controls
+curl -X POST http://<board-ip>:8080/control/camera/exposure/manual/200
+curl -X POST http://<board-ip>:8080/control/camera/exposure/auto
+curl -X POST http://<board-ip>:8080/control/camera/gain/manual/32
+curl -X POST http://<board-ip>:8080/control/camera/white_balance/manual/4500
+# 没有色温控件但提供红/蓝平衡时
+curl -X POST http://<board-ip>:8080/control/camera/white_balance/manual/128/128
 curl -X POST http://<board-ip>:8080/control/idr
 curl -X POST http://<board-ip>:8080/control/record/start
 curl -X POST http://<board-ip>:8080/control/record/stop
@@ -224,6 +267,18 @@ curl -X POST http://<board-ip>:8080/control/client/disconnect/00000001
 Web 控制台每秒刷新 CPU、内存、采集、队列、编码、RTSP、RTP 和录像状态，并提供“请求 IDR”、
 “开始录像”、“停止录像”、“切换保存目录”和“重启推流”控件。
 页面与 API 由同一个 HTTP server 提供，不依赖外部 CDN 或静态文件，也没有跨域配置要求。
+
+摄像头控制单元测试使用宿主机编译和 fake V4L2 驱动，不访问真实摄像头：
+
+```bash
+make test-camera-controls
+```
+
+存储安全测试使用 `/tmp` 下的伪 sysfs 和 mountinfo，不访问、格式化或写入真实块设备：
+
+```bash
+make test-storage
+```
 
 `/status` 的 `rtsp` 对象包含活动连接数、正在播放数和最大客户端数。`GET /clients`
 返回当前在线 RTSP 客户端的 IP、RTSP/RTP 端口、Session、状态、连接时间、在线时长和该客户端累计
@@ -249,16 +304,15 @@ JPEG，不参与颜色转换或编码；第一张快照尚未生成时接口返�
 `/status` 的 `preview` 对象包含启用状态、累计预览帧、错误数、输出尺寸和快照年龄。预览帧
 存储容量为 1，新帧会覆盖未处理旧帧，避免预览延迟持续增长。
 
-录像保存为 fragmented MP4 文件。未传 `--record-dir` 时，程序启动会按以下顺序自动选择第一个已挂载、
-可写的位置：
+录像保存为 fragmented MP4 文件。未传 `--record-dir` 时，程序只自动选择经过验证的外置 SD
+挂载点下的 `recordings`。SD 不存在、身份不明确或挂载失败时保持“录像不可用”，不会回退到
+`/userdata` 或程序工作目录。`userdata` 和 `local` 仅可由用户显式选择。
 
-1. 自动发现的外置 SD 卡挂载点下的 `recordings`；
-2. 板载数据分区 `/userdata/recordings`；
-3. 程序工作目录 `./recordings`。
-
-程序通过 `/proc/self/mountinfo` 枚举已挂载的 `mmcblk` 设备，并结合
-`/sys/class/block/mmcblk*/removable` 识别外置、可写的 SD 卡，因此不要求固定挂载在
-`/media/sdcard0`。根文件系统、`/userdata` 和不可移动的 eMMC 不会误判为外置卡。
+程序通过 `/proc/self/mountinfo` 枚举已挂载设备，同时要求 sysfs 的 `device/type=SD`；
+`removable` 只记录为诊断信息，因为 Linux MMC 驱动可能对可热插拔 SD 报告 `0`。CID、设备名、
+容量、PARTLABEL、PARTUUID、文件系统和挂载点会写入选择日志。
+设备身份不依赖 `mmcblk0/mmcblk1` 编号，也不再以 `sdcard0` 挂载点名称作为兜底。
+`uboot/misc/boot/recovery/backup/system_a/system_b/oem/userdata` 等 PARTLABEL 会被录像业务拒绝。
 开始录像时会重新解析自动目标，以支持程序启动后插卡。网页录像卡片中的下拉框可在“自动选择”、
 “SD 卡”、“用户数据”和“程序目录”之间切换。录像期间禁止切换，需先停止录像。
 网页每秒检查一次 SD 卡状态：检测到插入或拔出时显示半透明通知，并显示实际挂载点。
@@ -268,21 +322,21 @@ JPEG，不参与颜色转换或编码；第一张快照尚未生成时接口返�
 开始录像后会先请求 IDR，录像器只在收到包含 SPS/PPS 的 IDR 后创建第一个文件。SPS/PPS 写入
 MP4 的 `avcC`，IDR 作为首个媒体 sample，从而保证每个文件都有独立解码入口。录像过程中先写
 `.mp4.part`；每个 H.264 access unit 被写为独立的 `moof+mdat` fragment，正常完成后原子重命名
-为 `.mp4`。录像线程在每个 IDR 边界执行数据同步，并在创建或重命名文件后同步目录项；突然拔卡时
-通常只会损失最后一个尚未完整落盘的短 GOP，异常文件可从最后一个完整 fragment 恢复。
+为 `.mp4`。录像线程在每个 IDR 边界执行数据同步，并在创建或重命名文件后同步目录项。开始录像、
+创建每个新分段以及录像期间至少每秒重新验证挂载源；拔卡、只读重挂载或源设备失效后停止后续写入，
+保留 `.part` 供恢复，不会落到 eMMC 根文件系统下的同名目录。
 
 每个片段目标时长为 600 秒。达到10分钟后录像器请求新的 IDR，并在该 IDR 到达时完成旧文件、
 创建新文件，因此实际时长可能比10分钟多一个很短的 GOP 等待时间。录像写盘使用独立线程和
-64 packet 有界队列，不会直接阻塞编码线程。需要使用其他自定义位置时，仍可通过启动参数显式
-指定，该参数优先于自动选择：
+256 packet 有界队列，不会直接阻塞编码线程。显式本地录像可使用相对路径；绝对路径必须位于
+`/userdata` 或经过验证的外置 SD 挂载点：
 
 ```bash
---record-dir /data/recordings
+--record-dir ./recordings
 ```
 
-录像器会创建最后一级目录；如果使用 `/data/recordings`，请确保其父目录 `/data` 已存在且进程
-拥有写权限。对 SD 卡和 `/userdata`，每次开始录像前都会重新检查挂载点和读写属性；SD 卡被拔出或
-以只读方式重新挂载时会拒绝开始，避免把文件误写到根文件系统中同名的空挂载目录。网页只开放
+录像器只在最终存储校验成功后创建最后一级目录。对 SD 卡和 `/userdata`，每次开始录像前都会
+重新检查挂载点和读写属性；SD 卡被拔出或以只读方式重新挂载时会拒绝开始。网页只开放
 上述受控目标，不接受任意服务器路径；当前 HTTP 控制面没有鉴权，这样可以降低任意路径写入风险。
 没有任何可写录像位置时，RTSP 推流仍会正常启动，开始录像请求则会失败。
 
@@ -358,7 +412,12 @@ ffplay rtsp://<board-ip>:8554/live
 | `--rtsp-path <path>` | RTSP 路径，默认 `live` |
 | `--rtsp-bitrate <bps>` | H.264 目标码率，默认 `4000000` |
 | `--http-port <port>` | HTTP 控制面监听端口，默认 `8080` |
-| `--record-dir <directory>` | 分段 MP4 录像目录；未指定时自动按 SD 卡、userdata、本地顺序选择 |
+| `--record-dir <directory>` | 分段 MP4 录像目录；未指定时只自动选择经过验证的外置 SD |
+| `--audio` | 启用 USB 麦克风 AAC-LC 录像；需要带音频功能构建且同时启用 `--rtsp` |
+| `--audio-device <name>` | ALSA capture device，默认 `hw:CARD=Device,DEV=0` |
+| `--audio-rate <hz>` | 采样率，默认 `48000` |
+| `--audio-channels <count>` | 声道数，当前只接受单声道 `1` |
+| `--audio-bitrate <bps>` | AAC 码率，默认 `64000` |
 
 兼容旧版 UDP 位置参数：
 
@@ -475,7 +534,7 @@ RTSP 运行统计：
 - RTSP server 是轻量级实现，适合局域网调试、预览和功能验证。
 - 当前 RTSP server 不支持鉴权，不支持 RTP over RTSP TCP interleaved。
 - MPP H.264 + RTSP 需要 Rockchip MPP SDK；没有 `rk_mpi.h`、`librockchip_mpp` 时只能构建默认功能。
-- 项目当前没有集成音频、OSD、长期录像数据库索引、码率自适应或网络丢包恢复机制。
+- 项目当前没有集成 RTSP 音频、OSD、长期录像数据库索引、码率自适应或网络丢包恢复机制。
 
 ## 验证建议
 

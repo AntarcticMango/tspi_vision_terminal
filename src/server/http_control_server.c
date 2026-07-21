@@ -427,6 +427,8 @@ static void handle_status(http_control_server_t *server, int fd)
     char body[HTTP_BODY_MAX];
     char recording_path[APP_STATS_PATH_MAX * 2];
     char recording_directory[APP_STATS_PATH_MAX * 2];
+    char audio_device[256];
+    char audio_last_error[256];
     http_storage_status_t storage;
     char escaped_sd_mount_point[APP_STATS_PATH_MAX * 2];
     char escaped_recording_location[APP_STATS_PATH_MAX * 2];
@@ -441,6 +443,9 @@ static void handle_status(http_control_server_t *server, int fd)
     json_escape(s.recording_path, recording_path, sizeof(recording_path));
     json_escape(s.recording_directory, recording_directory,
                 sizeof(recording_directory));
+    json_escape(s.audio_device, audio_device, sizeof(audio_device));
+    json_escape(s.audio_last_error, audio_last_error,
+                sizeof(audio_last_error));
     memset(&storage, 0, sizeof(storage));
     if (server->storage_snapshot) {
         (void)server->storage_snapshot(server->control_opaque, &storage);
@@ -460,7 +465,8 @@ static void handle_status(http_control_server_t *server, int fd)
              "  \"rtp\": {\"packets_sent\": %lu},\n"
              "  \"system\": {\"cpu_valid\": %s, \"cpu_usage_percent\": %.2f, \"memory_valid\": %s, \"memory_available_bytes\": %llu, \"memory_total_bytes\": %llu, \"network_valid\": %s, \"network_download_bytes_per_second\": %.2f, \"network_upload_bytes_per_second\": %.2f},\n"
              "  \"storage\": {\"sd_mounted\": %s, \"sd_mount_point\": \"%s\", \"recording_location\": \"%s\", \"safe_eject_available\": %s, \"total_bytes\": %llu, \"available_bytes\": %llu, \"used_percent\": %.2f, \"full_policy\": \"%s\", \"minimum_free_bytes\": %llu, \"space_warning\": %s, \"stopped_by_space\": %s},\n"
-             "  \"recording\": {\"active\": %s, \"waiting_for_idr\": %s, \"bytes\": %lu, \"packets\": %lu, \"dropped\": %lu, \"files\": %lu, \"write_errors\": %lu, \"segment_duration_seconds\": %d, \"format\": \"fragmented_mp4\", \"directory\": \"%s\", \"path\": \"%s\"},\n"
+             "  \"audio\": {\"enabled\": %s, \"connected\": %s, \"capturing\": %s, \"device\": \"%s\", \"codec\": \"%s\", \"sample_rate\": %d, \"channels\": %d, \"bitrate\": %d, \"pcm_frames\": %lu, \"aac_packets\": %lu, \"aac_bytes\": %lu, \"xruns\": %lu, \"read_errors\": %lu, \"encode_errors\": %lu, \"last_error\": \"%s\"},\n"
+             "  \"recording\": {\"active\": %s, \"waiting_for_idr\": %s, \"has_audio\": %s, \"video_codec\": \"h264\", \"audio_codec\": \"%s\", \"bytes\": %lu, \"packets\": %lu, \"dropped\": %lu, \"files\": %lu, \"write_errors\": %lu, \"segment_duration_seconds\": %d, \"format\": \"fragmented_mp4\", \"directory\": \"%s\", \"path\": \"%s\"},\n"
              "  \"preview\": {\"enabled\": %s, \"frames\": %lu, \"errors\": %lu, \"width\": %d, \"height\": %d, \"age_ms\": %ld},\n"
              "  \"control_idr_requests\": %lu,\n"
              "  \"control_restart_requests\": %lu\n"
@@ -491,8 +497,18 @@ static void handle_status(http_control_server_t *server, int fd)
              sd_mounted && storage.available_bytes <= storage.minimum_free_bytes
                  ? "true" : "false",
              storage.stopped_by_space ? "true" : "false",
+             s.audio_enabled ? "true" : "false",
+             s.audio_connected ? "true" : "false",
+             s.audio_capturing ? "true" : "false",
+             audio_device, s.audio_enabled ? "aac" : "",
+             s.audio_sample_rate, s.audio_channels, s.audio_bitrate,
+             s.audio_pcm_frames, s.audio_aac_packets, s.audio_aac_bytes,
+             s.audio_xruns, s.audio_read_errors, s.audio_encode_errors,
+             audio_last_error,
              s.recording_active ? "true" : "false",
              s.recording_waiting_for_idr ? "true" : "false",
+             s.audio_enabled ? "true" : "false",
+             s.audio_enabled ? "aac" : "",
              s.recording_bytes,
              s.recording_packets, s.recording_dropped, s.recording_files,
              s.recording_write_errors,

@@ -47,6 +47,8 @@ static void verify_fragmented_mp4(const char *path)
     }
     assert(offset == (size_t)st.st_size);
     assert(saw_ftyp && saw_moov && saw_moof && saw_mdat);
+    assert(memmem(data, (size_t)st.st_size, "soun", 4) != NULL);
+    assert(memmem(data, (size_t)st.st_size, "mp4a", 4) != NULL);
     free(data);
 }
 
@@ -128,6 +130,7 @@ int main(void)
         0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21,
     };
     const unsigned char predicted[] = {0, 0, 0, 1, 0x41, 0x9a, 0x20};
+    const unsigned char aac[] = {0x21, 0x10, 0x04, 0x60};
     h264_recorder_config_t config;
     int file_count;
     atomic_int storage_available = 1;
@@ -144,6 +147,14 @@ int main(void)
     config.segment_duration_seconds = 2;
     config.codec_extra_data = extra;
     config.codec_extra_data_size = sizeof(extra);
+    config.audio.enabled = 1;
+    config.audio.sample_rate = 48000;
+    config.audio.channels = 1;
+    config.audio.bitrate = 64000;
+    config.audio.frame_length = 1024;
+    config.audio.decoder_config[0] = 0x11;
+    config.audio.decoder_config[1] = 0x88;
+    config.audio.decoder_config_size = 2;
     config.storage_validator = validate_test_storage;
     config.storage_validator_opaque = &storage_available;
 
@@ -159,6 +170,8 @@ int main(void)
     /* IDR 前的预测帧不会创建一个不可独立解码的片段。 */
     assert(h264_recorder_push(&recorder, predicted, sizeof(predicted)) == 0);
     assert(h264_recorder_push(&recorder, idr, sizeof(idr)) == 0);
+    assert(h264_recorder_push_audio(&recorder, aac, sizeof(aac),
+                                    1000000, 1024) == 0);
     /* 某些编码器会把 SPS/PPS 作为独立 packet，不能把它当作写盘错误。 */
     assert(h264_recorder_push(&recorder, extra, sizeof(extra)) == 0);
     assert(h264_recorder_push(&recorder, predicted, sizeof(predicted)) == 0);
@@ -172,7 +185,8 @@ int main(void)
     h264_recorder_snapshot(&recorder, &snapshot);
     assert(snapshot.active == 0);
     assert(strcmp(snapshot.directory, directory) == 0);
-    assert(snapshot.packets_written == 5);
+    assert(snapshot.packets_written == 6);
+    assert(snapshot.audio_packets_written == 1);
     assert(snapshot.files_completed == 2);
     assert(snapshot.write_errors == 0);
     assert(snapshot.bytes_written > sizeof(idr));
@@ -201,11 +215,11 @@ int main(void)
     assert(h264_recorder_push(&recorder, idr, sizeof(idr)) == 0);
     for (int i = 0; i < 200; i++) {
         h264_recorder_snapshot(&recorder, &snapshot);
-        if (snapshot.packets_written >= 7) break;
+        if (snapshot.packets_written >= 8) break;
         usleep(10000);
     }
     h264_recorder_snapshot(&recorder, &snapshot);
-    assert(snapshot.packets_written >= 7);
+    assert(snapshot.packets_written >= 8);
     atomic_store(&storage_available, 0);
     sleep(1);
     assert(h264_recorder_push(&recorder, predicted, sizeof(predicted)) == 0);

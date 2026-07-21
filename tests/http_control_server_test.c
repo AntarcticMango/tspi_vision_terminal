@@ -284,6 +284,9 @@ int main(void)
     test_stats = &stats;
     app_stats_set_outputs(&stats, 1, 1);
     app_stats_update_pipeline(&stats, 12, 3456, 2, 1, 10, 9, 0, 20);
+    app_stats_update_audio(&stats, 1, 1, 1, 48000, 1, 64000,
+                           48000, 47, 6144, 0, 0, 0,
+                           "hw:CARD=Device,DEV=0", "");
     assert(http_control_server_start(&server, &cfg) == 0);
     request(18080, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", "RK3566 视频控制台");
     request(18080, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"capture\": {\"frames\": 12");
@@ -313,6 +316,9 @@ int main(void)
     request(18080, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"network_download_bytes_per_second\":");
     request(18080, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"network_upload_bytes_per_second\":");
     request(18080, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"format\": \"fragmented_mp4\"");
+    request(18080, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"audio\": {\"enabled\": true");
+    request(18080, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"sample_rate\": 48000");
+    request(18080, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"has_audio\": true");
     request(18080, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"storage\": {\"sd_mounted\": true");
     request(18080, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"sd_mount_point\": \"/media/test-sd\"");
     request(18080, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"total_bytes\": 1048576");
