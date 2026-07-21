@@ -2,6 +2,7 @@
 #define HTTP_CONTROL_SERVER_H
 
 #include "common/app_stats.h"
+#include "capture/camera_controls.h"
 #include "streaming/rtsp_h264_server.h"
 #include "common/system_metrics.h"
 #ifdef ENABLE_JPEG_PREVIEW
@@ -21,6 +22,8 @@ typedef int (*http_clients_snapshot_fn)(void *opaque,
                                         rtsp_h264_clients_snapshot_t *snapshot);
 typedef int (*http_disconnect_client_fn)(void *opaque, const char *session_id);
 typedef int (*http_record_directory_fn)(void *opaque, const char *target_id);
+typedef int (*http_record_path_validator_fn)(const char *directory,
+                                             void *opaque);
 typedef struct http_storage_status {
     int mounted;
     uint64_t total_bytes;
@@ -35,6 +38,10 @@ typedef int (*http_storage_snapshot_fn)(void *opaque,
                                         http_storage_status_t *status);
 typedef int (*http_storage_policy_fn)(void *opaque, int full_policy,
                                       uint64_t minimum_free_bytes);
+typedef int (*http_camera_controls_snapshot_fn)(
+    void *opaque, camera_controls_snapshot_t *snapshot);
+typedef int (*http_camera_control_update_fn)(
+    void *opaque, const camera_control_update_t *update);
 
 #define HTTP_RECORD_DIRECTORY_BUSY (-2)
 #define HTTP_RECORD_DIRECTORY_UNKNOWN (-3)
@@ -53,11 +60,18 @@ typedef struct http_control_server_config {
     http_control_command_fn start_recording;
     http_control_command_fn stop_recording;
     http_record_directory_fn set_record_directory;
+    /* 文件列表、下载、删除和恢复前复用录像存储校验。 */
+    http_record_path_validator_fn validate_record_path;
+    void *record_path_validator_opaque;
     http_storage_snapshot_fn storage_snapshot;
     http_storage_policy_fn set_storage_policy;
     http_control_command_fn eject_storage;
     http_control_command_fn restart_stream;
     void *control_opaque;
+    /* 摄像头控制节点具有独立生命周期，不复用编码/录像 opaque。 */
+    http_camera_controls_snapshot_fn camera_controls_snapshot;
+    http_camera_control_update_fn camera_control_update;
+    void *camera_control_opaque;
     /* GET /clients 和 /status 的 RTSP 客户端计数来源；NULL 返回空列表。 */
     http_clients_snapshot_fn clients_snapshot;
     /* 按 Session 断开 RTSP 客户端；返回 -2 表示该 Session 已不在线。 */
@@ -86,11 +100,16 @@ typedef struct http_control_server {
     http_control_command_fn start_recording;
     http_control_command_fn stop_recording;
     http_record_directory_fn set_record_directory;
+    http_record_path_validator_fn validate_record_path;
+    void *record_path_validator_opaque;
     http_storage_snapshot_fn storage_snapshot;
     http_storage_policy_fn set_storage_policy;
     http_control_command_fn eject_storage;
     http_control_command_fn restart_stream;
     void *control_opaque;
+    http_camera_controls_snapshot_fn camera_controls_snapshot;
+    http_camera_control_update_fn camera_control_update;
+    void *camera_control_opaque;
     http_clients_snapshot_fn clients_snapshot;
     http_disconnect_client_fn disconnect_rtsp_client;
     /* HTTP 工作线程共享采样器，使用独立 mutex 保证相邻采样一致。 */

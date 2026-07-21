@@ -7,12 +7,15 @@ SYSROOT ?= $(shell $(CC) -print-sysroot)
 
 TARGET := rk_capture_demo
 BUILD_DIR := build
+HOST_CC ?= cc
+HOST_TEST_BUILD_DIR ?= /tmp/rk_capture_thread_project_tests
 
 # ── 源文件按子系统目录组织 ──────────────────────────────────
 # .o 输出到 build/<subdir>/，保持与源码目录一一对应
 
 OBJS := $(BUILD_DIR)/app/main.o \
         $(BUILD_DIR)/capture/camera_capture.o \
+        $(BUILD_DIR)/capture/camera_controls.o \
         $(BUILD_DIR)/capture/frame_queue.o \
         $(BUILD_DIR)/streaming/udp_streamer.o \
         $(BUILD_DIR)/common/app_stats.o \
@@ -130,6 +133,41 @@ release:
 clean:
 	rm -rf $(BUILD_DIR)
 
+$(BUILD_DIR)/tests/camera_controls_test: tests/camera_controls_test.c \
+        src/capture/camera_controls.c src/capture/camera_controls.h
+	mkdir -p $(BUILD_DIR)/tests
+	$(HOST_CC) -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Werror -O0 -g3 \
+		-pthread -Isrc -o $@ tests/camera_controls_test.c \
+		src/capture/camera_controls.c
+
+test-camera-controls: $(BUILD_DIR)/tests/camera_controls_test
+	$(BUILD_DIR)/tests/camera_controls_test
+
+$(HOST_TEST_BUILD_DIR)/recording_storage_test: tests/recording_storage_test.c \
+        src/recording/recording_storage.c src/recording/recording_storage.h
+	mkdir -p $(HOST_TEST_BUILD_DIR)
+	$(HOST_CC) -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Werror -O0 -g3 \
+		-pthread -Isrc -o $@ tests/recording_storage_test.c \
+		src/recording/recording_storage.c
+
+$(HOST_TEST_BUILD_DIR)/h264_recorder_test: tests/h264_recorder_test.c \
+        src/recording/h264_recorder.c src/recording/h264_recorder.h \
+        src/recording/fmp4_muxer.c src/recording/recording_catalog.c \
+        src/common/utils.c
+	mkdir -p $(HOST_TEST_BUILD_DIR)
+	$(HOST_CC) -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Werror -O0 -g3 \
+		-pthread -Isrc -Isrc/recording -o $@ tests/h264_recorder_test.c \
+		src/recording/h264_recorder.c src/recording/fmp4_muxer.c \
+		src/recording/recording_catalog.c src/common/utils.c
+
+test-recording-storage: $(HOST_TEST_BUILD_DIR)/recording_storage_test
+	$(HOST_TEST_BUILD_DIR)/recording_storage_test
+
+test-recording-hotplug: $(HOST_TEST_BUILD_DIR)/h264_recorder_test
+	$(HOST_TEST_BUILD_DIR)/h264_recorder_test
+
+test-storage: test-recording-storage test-recording-hotplug
+
 print:
 	@echo "CC              = $(CC)"
 	@echo "SYSROOT         = $(SYSROOT)"
@@ -145,4 +183,5 @@ print:
 
 -include $(DEPS)
 
-.PHONY: clean print debug release
+.PHONY: clean print debug release test-camera-controls test-recording-storage \
+	test-recording-hotplug test-storage

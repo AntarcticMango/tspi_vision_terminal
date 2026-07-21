@@ -8,6 +8,7 @@
 
 # Generated tooling files
 /compile_commands.json
+/rk_capture_storage.conf
 
 # Local executables and test output
 /rk_capture_demo
@@ -21,4 +22,3 @@ __pycache__/
 *.swo
 *~
 .clangd/index/
-

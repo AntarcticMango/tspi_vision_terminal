@@ -12,6 +12,19 @@
 #include "common/logger.h"
 #include "recording/recording_catalog.h"
 
+static int validate_storage_target(h264_recorder_t *recorder,
+                                   const char *directory)
+{
+    if (!recorder->storage_validator) return 0;
+    if (recorder->storage_validator(directory,
+                                    recorder->storage_validator_opaque) < 0) {
+        LOG_ERROR("h264_recorder: storage validation failed; stopping before "
+                  "write: %s\n", directory);
+        return H264_RECORDER_STORAGE_LOST;
+    }
+    return 0;
+}
+
 static int check_storage_space(h264_recorder_t *recorder)
 {
     struct statvfs fs;
@@ -36,6 +49,9 @@ static int check_storage_space(h264_recorder_t *recorder)
     policy = recorder->full_policy;
     pthread_mutex_unlock(&recorder->mutex);
 
+    if (validate_storage_target(recorder, directory) < 0) {
+        return H264_RECORDER_STORAGE_LOST;
+    }
     if (statvfs(directory, &fs) < 0) return -1;
     available = (uint64_t)fs.f_bavail * (uint64_t)fs.f_frsize;
     if (available > minimum) return 0;
@@ -94,6 +110,8 @@ static int open_segment(h264_recorder_t *recorder)
     pthread_mutex_lock(&recorder->mutex);
     snprintf(directory, sizeof(directory), "%s", recorder->directory);
     pthread_mutex_unlock(&recorder->mutex);
+
+    if (validate_storage_target(recorder, directory) < 0) return -1;
 
     clock_gettime(CLOCK_REALTIME, &ts);
     localtime_r(&ts.tv_sec, &tm_value);
@@ -297,6 +315,8 @@ int h264_recorder_init(h264_recorder_t *recorder,
         ? config->segment_duration_seconds
         : H264_RECORDER_DEFAULT_SEGMENT_SECONDS;
     recorder->full_policy = H264_RECORDER_FULL_STOP;
+    recorder->storage_validator = config->storage_validator;
+    recorder->storage_validator_opaque = config->storage_validator_opaque;
     if (statvfs(config->directory, &fs) == 0) {
         recorder->minimum_free_bytes =
             ((uint64_t)fs.f_blocks * (uint64_t)fs.f_frsize) / 10U;
@@ -341,7 +361,8 @@ int h264_recorder_start(h264_recorder_t *recorder)
         pthread_mutex_unlock(&recorder->mutex);
         return H264_RECORDER_BUSY;
     }
-    if (ensure_directory(recorder->directory) < 0 ||
+    if (validate_storage_target(recorder, recorder->directory) < 0 ||
+        ensure_directory(recorder->directory) < 0 ||
         access(recorder->directory, W_OK) != 0) {
         pthread_mutex_unlock(&recorder->mutex);
         return -1;
@@ -407,7 +428,8 @@ int h264_recorder_set_directory(h264_recorder_t *recorder,
         pthread_mutex_unlock(&recorder->mutex);
         return H264_RECORDER_BUSY;
     }
-    if (ensure_directory(directory) < 0 || access(directory, W_OK) != 0) {
+    if (validate_storage_target(recorder, directory) < 0 ||
+        ensure_directory(directory) < 0 || access(directory, W_OK) != 0) {
         result = -1;
     } else {
         struct statvfs fs;

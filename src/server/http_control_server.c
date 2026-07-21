@@ -29,6 +29,7 @@
 #define HTTP_RECORDING_DELETE_PREFIX "/control/recordings/delete/"
 #define HTTP_RECORDING_RECOVER_PREFIX "/control/recordings/recover/"
 #define HTTP_STORAGE_POLICY_PREFIX "/control/storage/policy/"
+#define HTTP_CAMERA_CONTROL_PREFIX "/control/camera/"
 
 static int valid_session_id(const char *session_id)
 {
@@ -126,6 +127,15 @@ static int is_active_recording_part(const app_stats_snapshot_t *snapshot,
     return strcmp(active_part, name) == 0;
 }
 
+static int recording_path_is_available(http_control_server_t *server,
+                                       const char *directory)
+{
+    return directory && directory[0] &&
+           (!server->validate_record_path ||
+            server->validate_record_path(
+                directory, server->record_path_validator_opaque) >= 0);
+}
+
 static void handle_recordings(http_control_server_t *server, int fd)
 {
     app_stats_snapshot_t stats;
@@ -142,7 +152,8 @@ static void handle_recordings(http_control_server_t *server, int fd)
                   "{\"directory\":\"\",\"files\":[],\"abnormal\":[]}\n");
         return;
     }
-    if (recording_catalog_list(stats.recording_directory,
+    if (!recording_path_is_available(server, stats.recording_directory) ||
+        recording_catalog_list(stats.recording_directory,
                                stats.recording_active
                                    ? stats.recording_path : NULL,
                                &catalog) < 0) {
@@ -335,6 +346,11 @@ static void handle_recording_file(http_control_server_t *server, int fd,
         return;
     }
     app_stats_snapshot(server->stats, &stats);
+    if (!recording_path_is_available(server, stats.recording_directory)) {
+        send_json(fd, 503, "Service Unavailable",
+                  "{\"ok\":false,\"error\":\"storage_unavailable\"}\n");
+        return;
+    }
     if (recording_catalog_open(stats.recording_directory, name, download,
                                &file_fd, &size) < 0) {
         send_json(fd, 404, "Not Found",
@@ -360,6 +376,11 @@ static void handle_recording_mutation(http_control_server_t *server, int fd,
         return;
     }
     app_stats_snapshot(server->stats, &stats);
+    if (!recording_path_is_available(server, stats.recording_directory)) {
+        send_json(fd, 503, "Service Unavailable",
+                  "{\"ok\":false,\"error\":\"storage_unavailable\"}\n");
+        return;
+    }
     if (is_active_recording_part(&stats, name)) {
         send_json(fd, 409, "Conflict",
                   "{\"ok\":false,\"error\":\"recording_active\"}\n");
@@ -523,6 +544,197 @@ static void handle_clients(http_control_server_t *server, int fd)
     send_json(fd, 200, "OK", body);
 }
 
+static int append_camera_control_json(char *body, size_t capacity,
+                                      size_t *used,
+                                      const camera_control_info_t *info,
+                                      int prepend_comma)
+{
+    char escaped_key[CAMERA_CONTROL_KEY_MAX * 2];
+    char escaped_name[CAMERA_CONTROL_NAME_MAX * 2];
+    int failed;
+    json_escape(info->key, escaped_key, sizeof(escaped_key));
+    json_escape(info->name, escaped_name, sizeof(escaped_name));
+    failed = append_format(
+        body, capacity, used,
+        "%s{\"key\":\"%s\",\"name\":\"%s\",\"cid\":%u,"
+        "\"type\":%u,\"flags\":%u,\"supported\":%s,"
+        "\"writable\":%s,\"current_valid\":%s,"
+        "\"minimum\":%lld,\"maximum\":%lld,\"step\":%llu,"
+        "\"default\":%lld,\"current\":%lld,\"menu\":[",
+        prepend_comma ? "," : "", escaped_key, escaped_name,
+        info->v4l2_id, info->type, info->flags,
+        info->supported ? "true" : "false",
+        info->writable ? "true" : "false",
+        info->current_valid ? "true" : "false",
+        (long long)info->minimum, (long long)info->maximum,
+        (unsigned long long)info->step,
+        (long long)info->default_value, (long long)info->current_value) < 0;
+    for (size_t i = 0; !failed && i < info->menu_count; i++) {
+        char escaped_menu[CAMERA_CONTROL_MENU_NAME_MAX * 2];
+        json_escape(info->menu[i].name, escaped_menu, sizeof(escaped_menu));
+        failed |= append_format(
+            body, capacity, used,
+            "%s{\"value\":%lld,\"name\":\"%s\"}",
+            i ? "," : "", (long long)info->menu[i].value,
+            escaped_menu) < 0;
+    }
+    failed |= append_format(body, capacity, used, "]}") < 0;
+    return failed ? -1 : 0;
+}
+
+static int format_camera_controls_json(
+    const camera_controls_snapshot_t *snapshot,
+    char *body, size_t capacity, size_t *body_size)
+{
+    char escaped_device[CAMERA_CONTROLS_DEVICE_NAME_MAX * 2];
+    size_t used = 0;
+    int failed;
+    json_escape(snapshot->device_name, escaped_device, sizeof(escaped_device));
+    failed = append_format(body, capacity, &used,
+                           "{\"available\":true,\"device\":\"%s\","
+                           "\"controls\":[", escaped_device) < 0;
+    for (size_t i = 0; !failed && i < snapshot->control_count; i++) {
+        failed |= append_camera_control_json(body, capacity, &used,
+                                             &snapshot->controls[i],
+                                             i != 0) < 0;
+    }
+    failed |= append_format(body, capacity, &used, "]}\n") < 0;
+    if (failed) return -1;
+    *body_size = used;
+    return 0;
+}
+
+static void handle_camera_controls(http_control_server_t *server, int fd)
+{
+    camera_controls_snapshot_t snapshot;
+    char body[HTTP_BODY_MAX];
+    size_t body_size;
+    if (!server->camera_controls_snapshot) {
+        send_json(fd, 200, "OK",
+                  "{\"available\":false,\"controls\":[]}\n");
+        return;
+    }
+    if (server->camera_controls_snapshot(server->camera_control_opaque,
+                                         &snapshot) < 0) {
+        send_json(fd, 503, "Service Unavailable",
+                  "{\"ok\":false,\"error\":\"camera_control_io\"}\n");
+        return;
+    }
+    if (format_camera_controls_json(&snapshot, body, sizeof(body),
+                                    &body_size) < 0) {
+        send_json(fd, 500, "Internal Server Error",
+                  "{\"ok\":false,\"error\":\"response_too_large\"}\n");
+        return;
+    }
+    send_response_data(fd, 200, "OK", "application/json; charset=utf-8",
+                       body, body_size);
+}
+
+static int parse_camera_control_update(const char *command,
+                                       camera_control_update_t *update)
+{
+    char copy[192];
+    char *save = NULL;
+    char *group;
+    char *mode;
+    char *value;
+    char *second_value;
+    char *extra;
+    char *end = NULL;
+    long long parsed;
+    long long parsed_second;
+    if (!command || !command[0] || !update ||
+        strlen(command) >= sizeof(copy)) return -1;
+    snprintf(copy, sizeof(copy), "%s", command);
+    group = strtok_r(copy, "/", &save);
+    mode = strtok_r(NULL, "/", &save);
+    value = strtok_r(NULL, "/", &save);
+    second_value = strtok_r(NULL, "/", &save);
+    extra = strtok_r(NULL, "/", &save);
+    if (!group || !mode || extra) return -1;
+    memset(update, 0, sizeof(*update));
+    if (strcmp(group, "exposure") == 0) {
+        update->group = CAMERA_CONTROL_GROUP_EXPOSURE;
+    } else if (strcmp(group, "gain") == 0) {
+        update->group = CAMERA_CONTROL_GROUP_GAIN;
+    } else if (strcmp(group, "white_balance") == 0) {
+        update->group = CAMERA_CONTROL_GROUP_WHITE_BALANCE;
+    } else {
+        return -1;
+    }
+    if (strcmp(mode, "auto") == 0) {
+        if (value || second_value) return -1;
+        update->mode = CAMERA_CONTROL_MODE_AUTO;
+        return 0;
+    }
+    if (strcmp(mode, "manual") != 0) return -1;
+    update->mode = CAMERA_CONTROL_MODE_MANUAL;
+    if (!value) return 0;
+    errno = 0;
+    parsed = strtoll(value, &end, 10);
+    if (errno || !end || *end != '\0') return -1;
+    if (second_value) {
+        if (update->group != CAMERA_CONTROL_GROUP_WHITE_BALANCE) return -1;
+        errno = 0;
+        end = NULL;
+        parsed_second = strtoll(second_value, &end, 10);
+        if (errno || !end || *end != '\0') return -1;
+        update->has_red_blue = 1;
+        update->red_balance = (int64_t)parsed;
+        update->blue_balance = (int64_t)parsed_second;
+    } else {
+        update->has_value = 1;
+        update->value = (int64_t)parsed;
+    }
+    return 0;
+}
+
+static void handle_camera_control_update(http_control_server_t *server, int fd,
+                                         const char *command)
+{
+    camera_control_update_t update;
+    int result;
+    if (!server->camera_control_update) {
+        send_json(fd, 503, "Service Unavailable",
+                  "{\"ok\":false,\"error\":\"camera_control_unavailable\"}\n");
+        return;
+    }
+    if (parse_camera_control_update(command, &update) < 0) {
+        send_json(fd, 400, "Bad Request",
+                  "{\"ok\":false,\"error\":\"invalid_camera_control\"}\n");
+        return;
+    }
+    result = server->camera_control_update(server->camera_control_opaque,
+                                           &update);
+    if (result == CAMERA_CONTROL_ERROR_INVALID ||
+        result == CAMERA_CONTROL_ERROR_OUT_OF_RANGE) {
+        send_json(fd, 400, "Bad Request",
+                  result == CAMERA_CONTROL_ERROR_OUT_OF_RANGE
+                      ? "{\"ok\":false,\"error\":\"out_of_range\"}\n"
+                      : "{\"ok\":false,\"error\":\"invalid_camera_control\"}\n");
+        return;
+    }
+    if (result == CAMERA_CONTROL_ERROR_UNSUPPORTED) {
+        send_json(fd, 422, "Unprocessable Content",
+                  "{\"ok\":false,\"error\":\"control_unsupported\"}\n");
+        return;
+    }
+    if (result == CAMERA_CONTROL_ERROR_READ_ONLY ||
+        result == CAMERA_CONTROL_ERROR_INACTIVE) {
+        send_json(fd, 409, "Conflict",
+                  result == CAMERA_CONTROL_ERROR_READ_ONLY
+                      ? "{\"ok\":false,\"error\":\"control_read_only\"}\n"
+                      : "{\"ok\":false,\"error\":\"control_inactive_or_busy\"}\n");
+        return;
+    }
+    if (result < 0) {
+        send_json(fd, 503, "Service Unavailable",
+                  "{\"ok\":false,\"error\":\"camera_control_io\"}\n");
+        return;
+    }
+    send_json(fd, 200, "OK", "{\"ok\":true}\n");
+}
+
 /*
  * 处理单个短连接请求。
  * 当前只解析请求行中的 method/path，不处理请求体和持久连接，适合设备侧小型
@@ -570,6 +782,28 @@ static void handle_client(http_control_server_t *server, int fd)
             send_json(fd, 405, "Method Not Allowed", "{\"ok\":false,\"error\":\"method_not_allowed\"}\n");
         } else {
             handle_clients(server, fd);
+        }
+        return;
+    }
+
+    if (strcmp(path, "/camera/controls") == 0) {
+        if (strcmp(method, "GET") != 0) {
+            send_json(fd, 405, "Method Not Allowed",
+                      "{\"ok\":false,\"error\":\"method_not_allowed\"}\n");
+        } else {
+            handle_camera_controls(server, fd);
+        }
+        return;
+    }
+
+    if (strncmp(path, HTTP_CAMERA_CONTROL_PREFIX,
+                strlen(HTTP_CAMERA_CONTROL_PREFIX)) == 0) {
+        if (strcmp(method, "POST") != 0) {
+            send_json(fd, 405, "Method Not Allowed",
+                      "{\"ok\":false,\"error\":\"method_not_allowed\"}\n");
+        } else {
+            handle_camera_control_update(
+                server, fd, path + strlen(HTTP_CAMERA_CONTROL_PREFIX));
         }
         return;
     }
@@ -991,11 +1225,16 @@ int http_control_server_start(http_control_server_t *server,
     server->start_recording = cfg->start_recording;
     server->stop_recording = cfg->stop_recording;
     server->set_record_directory = cfg->set_record_directory;
+    server->validate_record_path = cfg->validate_record_path;
+    server->record_path_validator_opaque = cfg->record_path_validator_opaque;
     server->storage_snapshot = cfg->storage_snapshot;
     server->set_storage_policy = cfg->set_storage_policy;
     server->eject_storage = cfg->eject_storage;
     server->restart_stream = cfg->restart_stream;
     server->control_opaque = cfg->control_opaque;
+    server->camera_controls_snapshot = cfg->camera_controls_snapshot;
+    server->camera_control_update = cfg->camera_control_update;
+    server->camera_control_opaque = cfg->camera_control_opaque;
     server->clients_snapshot = cfg->clients_snapshot;
     server->disconnect_rtsp_client = cfg->disconnect_rtsp_client;
     system_metrics_init(&server->system_metrics);

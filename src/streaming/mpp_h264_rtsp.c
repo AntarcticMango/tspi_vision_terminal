@@ -553,6 +553,8 @@ int mpp_h264_rtsp_init(mpp_h264_rtsp_t *streamer,
         .segment_duration_seconds = H264_RECORDER_DEFAULT_SEGMENT_SECONDS,
         .codec_extra_data = extra_data,
         .codec_extra_data_size = extra_data_size,
+        .storage_validator = cfg->recording_storage_validator,
+        .storage_validator_opaque = cfg->recording_storage_validator_opaque,
     };
     if (h264_recorder_init(&streamer->recorder, &recorder_cfg) < 0) {
         free(extra_data);

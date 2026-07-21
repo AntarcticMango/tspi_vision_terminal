@@ -17,9 +17,19 @@ static int disconnect_requests;
 static int directory_requests;
 static int eject_requests;
 static int policy_requests;
+static int camera_update_requests;
+static int recording_path_available = 1;
+static camera_control_update_t last_camera_update;
 static char disconnected_session[32];
 static app_stats_t *test_stats;
 static const char *test_record_directory = "/tmp";
+
+static int validate_record_path(const char *directory, void *opaque)
+{
+    (void)directory;
+    (void)opaque;
+    return recording_path_available ? 0 : -1;
+}
 
 static void create_file(const char *path, const char *data)
 {
@@ -157,6 +167,61 @@ static int eject_storage(void *opaque)
     return 0;
 }
 
+static int camera_controls_snapshot_callback(
+    void *opaque, camera_controls_snapshot_t *snapshot)
+{
+    camera_control_info_t *mode;
+    camera_control_info_t *value;
+    (void)opaque;
+    memset(snapshot, 0, sizeof(*snapshot));
+    snprintf(snapshot->device_name, sizeof(snapshot->device_name),
+             "/dev/v4l-subdev2");
+    snapshot->control_count = 2;
+    mode = &snapshot->controls[0];
+    mode->id = CAMERA_CONTROL_EXPOSURE_AUTO;
+    mode->v4l2_id = V4L2_CID_EXPOSURE_AUTO;
+    mode->type = V4L2_CTRL_TYPE_MENU;
+    mode->supported = 1;
+    mode->writable = 1;
+    mode->current_valid = 1;
+    mode->minimum = V4L2_EXPOSURE_AUTO;
+    mode->maximum = V4L2_EXPOSURE_MANUAL;
+    mode->step = 1;
+    mode->current_value = V4L2_EXPOSURE_AUTO;
+    snprintf(mode->key, sizeof(mode->key), "exposure_auto");
+    snprintf(mode->name, sizeof(mode->name), "Exposure Mode");
+    value = &snapshot->controls[1];
+    value->id = CAMERA_CONTROL_EXPOSURE;
+    value->v4l2_id = V4L2_CID_EXPOSURE_ABSOLUTE;
+    value->type = V4L2_CTRL_TYPE_INTEGER;
+    value->supported = 1;
+    value->current_valid = 1;
+    value->minimum = 10;
+    value->maximum = 1000;
+    value->step = 10;
+    value->default_value = 100;
+    value->current_value = 200;
+    snprintf(value->key, sizeof(value->key), "exposure");
+    snprintf(value->name, sizeof(value->name), "Exposure");
+    return 0;
+}
+
+static int camera_control_update(void *opaque,
+                                 const camera_control_update_t *update)
+{
+    (void)opaque;
+    camera_update_requests++;
+    last_camera_update = *update;
+    if (update->group == CAMERA_CONTROL_GROUP_WHITE_BALANCE &&
+        !update->has_red_blue) {
+        return CAMERA_CONTROL_ERROR_UNSUPPORTED;
+    }
+    if (update->has_value && update->value == 999) {
+        return CAMERA_CONTROL_ERROR_OUT_OF_RANGE;
+    }
+    return 0;
+}
+
 static void request(int port, const char *request_text, const char *expected)
 {
     struct sockaddr_in addr = {0};
@@ -194,11 +259,16 @@ int main(void)
         .start_recording = start_recording,
         .stop_recording = stop_recording,
         .set_record_directory = set_record_directory,
+        .validate_record_path = validate_record_path,
+        .record_path_validator_opaque = NULL,
         .storage_snapshot = storage_snapshot,
         .set_storage_policy = set_storage_policy,
         .eject_storage = eject_storage,
         .restart_stream = restart_stream,
         .control_opaque = NULL,
+        .camera_controls_snapshot = camera_controls_snapshot_callback,
+        .camera_control_update = camera_control_update,
+        .camera_control_opaque = NULL,
         .clients_snapshot = clients_snapshot,
         .disconnect_rtsp_client = disconnect_rtsp_client,
     };
@@ -217,6 +287,25 @@ int main(void)
     assert(http_control_server_start(&server, &cfg) == 0);
     request(18080, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", "RK3566 视频控制台");
     request(18080, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"capture\": {\"frames\": 12");
+    request(18080, "GET /camera/controls HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"device\":\"/dev/v4l-subdev2\"");
+    request(18080, "GET /camera/controls HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"key\":\"exposure\"");
+    request(18080, "POST /control/camera/exposure/manual/200 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", "\"ok\":true");
+    assert(last_camera_update.group == CAMERA_CONTROL_GROUP_EXPOSURE);
+    assert(last_camera_update.mode == CAMERA_CONTROL_MODE_MANUAL);
+    assert(last_camera_update.has_value && last_camera_update.value == 200);
+    request(18080, "POST /control/camera/gain/auto HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", "\"ok\":true");
+    assert(last_camera_update.group == CAMERA_CONTROL_GROUP_GAIN);
+    assert(last_camera_update.mode == CAMERA_CONTROL_MODE_AUTO);
+    assert(!last_camera_update.has_value);
+    request(18080, "POST /control/camera/exposure/manual/999 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", "400 Bad Request");
+    request(18080, "POST /control/camera/white_balance/manual/120/140 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", "\"ok\":true");
+    assert(last_camera_update.group == CAMERA_CONTROL_GROUP_WHITE_BALANCE);
+    assert(last_camera_update.has_red_blue);
+    assert(last_camera_update.red_balance == 120);
+    assert(last_camera_update.blue_balance == 140);
+    request(18080, "POST /control/camera/white_balance/auto HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", "422 Unprocessable Content");
+    request(18080, "POST /control/camera/exposure/bad HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", "400 Bad Request");
+    request(18080, "GET /control/camera/exposure/auto HTTP/1.1\r\nHost: localhost\r\n\r\n", "405 Method Not Allowed");
     request(18080, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"active_clients\": 2");
     request(18080, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"playing_clients\": 1");
     request(18080, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n", "\"system\": {\"cpu_valid\":");
@@ -244,6 +333,12 @@ int main(void)
     request(18080, "GET /recordings/file/record_unit.mp4 HTTP/1.1\r\nHost: localhost\r\nRange: bytes=2-5\r\n\r\n", "206 Partial Content");
     request(18080, "GET /recordings/file/record_unit.mp4 HTTP/1.1\r\nHost: localhost\r\nRange: bytes=2-5\r\n\r\n", "\r\n\r\n2345");
     request(18080, "GET /recordings/download/record_legacy.h264.part HTTP/1.1\r\nHost: localhost\r\n\r\n", "Content-Disposition: attachment");
+    recording_path_available = 0;
+    request(18080, "GET /recordings HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "503 Service Unavailable");
+    request(18080, "POST /control/recordings/delete/record_unit.mp4 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+            "503 Service Unavailable");
+    recording_path_available = 1;
     app_stats_update_recording(&stats, 1, 0, 0, 0, 0, 0, 0, 600,
                                recordings_directory, mp4_path);
     request(18080, "POST /control/recordings/delete/record_unit.mp4.part HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", "409 Conflict");
@@ -281,6 +376,7 @@ int main(void)
     assert(strcmp(disconnected_session, "99999999") == 0);
     assert(directory_requests == 4);
     assert(policy_requests == 1);
+    assert(camera_update_requests == 5);
     http_control_server_stop(&server);
     app_stats_deinit(&stats);
     assert(rmdir(recordings_directory) == 0);

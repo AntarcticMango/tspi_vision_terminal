@@ -33,8 +33,10 @@ typedef struct mpp_h264_rtsp_config {
     int rtsp_port;
     /* RTSP 路径；NULL 使用 live。 */
     const char *rtsp_path;
-    /* 分段 MP4 录像目录；上层通常先完成 SD 卡优先选择，NULL 兜底为 ./recordings。 */
+    /* 分段 MP4 录像目录；上层负责显式选择，不能在 SD 失败时隐式回退。 */
     const char *record_dir;
+    h264_recorder_storage_validator_fn recording_storage_validator;
+    void *recording_storage_validator_opaque;
 } mpp_h264_rtsp_config_t;
 
 /*

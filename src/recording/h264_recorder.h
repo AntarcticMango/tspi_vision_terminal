@@ -12,7 +12,11 @@
 #define H264_RECORDER_QUEUE_CAPACITY 64
 #define H264_RECORDER_BUSY (-2)
 #define H264_RECORDER_SPACE_STOPPED (-3)
+#define H264_RECORDER_STORAGE_LOST (-4)
 #define H264_RECORDER_DEFAULT_SEGMENT_SECONDS 600
+
+typedef int (*h264_recorder_storage_validator_fn)(const char *directory,
+                                                  void *opaque);
 
 typedef enum h264_recorder_full_policy {
     H264_RECORDER_FULL_STOP = 0,
@@ -27,6 +31,9 @@ typedef struct h264_recorder_config {
     int segment_duration_seconds;
     const void *codec_extra_data;
     size_t codec_extra_data_size;
+    /* 可选。开始、创建新分段及录像期间周期调用；负值会 fail closed。 */
+    h264_recorder_storage_validator_fn storage_validator;
+    void *storage_validator_opaque;
 } h264_recorder_config_t;
 
 typedef struct h264_record_packet {
@@ -76,6 +83,8 @@ typedef struct h264_recorder {
     time_t last_space_check;
     int stopped_by_space;
     int storage_policy_configured;
+    h264_recorder_storage_validator_fn storage_validator;
+    void *storage_validator_opaque;
     uint64_t segment_frames;
     unsigned long segment_sequence;
     fmp4_parameter_sets_t parameter_sets;

@@ -24,15 +24,18 @@
  */
 
 #include <errno.h>
+#include <limits.h>
 #include <signal.h>
 #include "common/utils.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "common/app_stats.h"
 #include "capture/camera_capture.h"
+#include "capture/camera_controls.h"
 #include "capture/frame_queue.h"
 #include "common/logger.h"
 #include "streaming/udp_streamer.h"
@@ -77,12 +80,46 @@ static void on_signal(int signo)
     g_running = 0;
 }
 
+#ifdef ENABLE_MPP_RTSP
+static recording_storage_guard_t recording_storage_guard =
+    RECORDING_STORAGE_GUARD_INITIALIZER;
+
+static int validate_recording_storage(const char *directory, void *opaque)
+{
+    (void)opaque;
+    return recording_storage_validate_directory(directory);
+}
+
+static int validate_pinned_recording_storage(const char *directory,
+                                             void *opaque)
+{
+    (void)opaque;
+    return recording_storage_guard_validate(&recording_storage_guard,
+                                            directory);
+}
+#endif
+
+#ifdef ENABLE_HTTP_CONTROL
+static int http_camera_controls_snapshot(
+    void *opaque, camera_controls_snapshot_t *snapshot)
+{
+    return camera_controls_snapshot((camera_controls_t *)opaque, snapshot);
+}
+
+static int http_camera_control_update(
+    void *opaque, const camera_control_update_t *update)
+{
+    return camera_controls_update((camera_controls_t *)opaque, update);
+}
+#endif
+
 #if defined(ENABLE_HTTP_CONTROL) && defined(ENABLE_MPP_RTSP)
 typedef struct http_media_control_context {
     mpp_h264_rtsp_t *streamer;
     app_stats_t *stats;
     /* auto/sdcard/userdata/local；空字符串表示命令行自定义路径。 */
     char recording_target_id[16];
+    char storage_policy_path[RECORDING_STORAGE_PATH_MAX];
 } http_media_control_context_t;
 
 static void sync_recording_stats(http_media_control_context_t *context)
@@ -110,6 +147,9 @@ static int http_start_recording(void *opaque)
     char directory[RECORDING_STORAGE_PATH_MAX];
     int ret;
 
+    mpp_h264_rtsp_record_snapshot(context->streamer, &snapshot);
+    if (snapshot.active) return 0;
+    recording_storage_guard_reset(&recording_storage_guard);
     /* 热插拔后在真正开始录像前重新解析受管目标。 */
     if (context->recording_target_id[0]) {
         ret = recording_storage_resolve(context->recording_target_id,
@@ -163,7 +203,10 @@ static int http_disconnect_rtsp_client(void *opaque, const char *session_id)
 static int http_set_record_directory(void *opaque, const char *target_id)
 {
     http_media_control_context_t *context = opaque;
+    h264_recorder_snapshot_t snapshot;
     char directory[RECORDING_STORAGE_PATH_MAX];
+    mpp_h264_rtsp_record_snapshot(context->streamer, &snapshot);
+    if (snapshot.active) return HTTP_RECORD_DIRECTORY_BUSY;
     int result = recording_storage_resolve(target_id, directory, sizeof(directory));
     if (result == RECORDING_STORAGE_UNKNOWN) {
         return HTTP_RECORD_DIRECTORY_UNKNOWN;
@@ -173,6 +216,7 @@ static int http_set_record_directory(void *opaque, const char *target_id)
     }
     if (result < 0) return HTTP_RECORD_DIRECTORY_UNAVAILABLE;
 
+    recording_storage_guard_reset(&recording_storage_guard);
     result = mpp_h264_rtsp_set_record_directory(context->streamer, directory);
     if (result == H264_RECORDER_BUSY) return HTTP_RECORD_DIRECTORY_BUSY;
     if (result < 0) return HTTP_RECORD_DIRECTORY_UNAVAILABLE;
@@ -215,6 +259,16 @@ static int http_set_storage_policy(void *opaque, int full_policy,
                                    uint64_t minimum_free_bytes)
 {
     http_media_control_context_t *context = opaque;
+    recording_storage_policy_config_t config = {
+        .full_policy = full_policy,
+        .minimum_free_bytes = minimum_free_bytes,
+    };
+    if (recording_storage_policy_save(context->storage_policy_path,
+                                      &config) < 0) {
+        LOG_ERROR("recording: cannot persist storage policy to %s: %s\n",
+                  context->storage_policy_path, strerror(errno));
+        return -1;
+    }
     return mpp_h264_rtsp_set_storage_policy(context->streamer, full_policy,
                                             minimum_free_bytes);
 }
@@ -265,7 +319,16 @@ static void usage(const char *prog)
     fprintf(stderr, "  --rtsp-path <path>         RTSP path, default live\n");
     fprintf(stderr, "  --rtsp-bitrate <bps>       H.264 bitrate, default 4000000\n");
     fprintf(stderr, "  --http-port <port>         HTTP control port, default 8080\n");
-    fprintf(stderr, "  --record-dir <directory>   MP4 recording directory, default auto (SD card first)\n");
+    fprintf(stderr, "  --record-dir <directory>   MP4 directory; default auto uses verified external SD only\n");
+    fprintf(stderr, "  --camera-control-device <device>  V4L2 control node; defaults to capture device\n");
+    fprintf(stderr, "  --exposure-mode <auto|manual>     Exposure mode\n");
+    fprintf(stderr, "  --exposure <value>                 Manual exposure value in driver units\n");
+    fprintf(stderr, "  --gain-mode <auto|manual>          Gain mode\n");
+    fprintf(stderr, "  --gain <value>                     Manual gain value in driver units\n");
+    fprintf(stderr, "  --wb-mode <auto|manual>            White-balance mode\n");
+    fprintf(stderr, "  --wb-temperature <value>           Manual white-balance temperature\n");
+    fprintf(stderr, "  --red-balance <value>               Manual red balance (paired with blue)\n");
+    fprintf(stderr, "  --blue-balance <value>              Manual blue balance (paired with red)\n");
     fprintf(stderr, "Legacy UDP form is still accepted: %s [device] [width] [height] [fps] <ip> <port>\n", prog);
 }
 
@@ -283,6 +346,9 @@ typedef struct app_config {
     int width;
     int height;
     int fps;
+    /* 独立 V4L2 sensor/control node 及显式启动控制。 */
+    const char *camera_control_device;
+    camera_control_profile_t camera_control_profile;
 
     /* UDP 原始帧推流参数；udp_host 为 NULL 表示不启用。 */
     const char *udp_host;
@@ -321,6 +387,114 @@ static void app_config_set_defaults(app_config_t *cfg)
     cfg->rtsp_path = "live";
     cfg->http_port = 8080;
     cfg->record_dir = NULL;
+}
+
+static int parse_camera_control_mode(const char *value,
+                                     camera_control_mode_t *mode)
+{
+    if (!value || !mode) return -1;
+    if (strcmp(value, "auto") == 0) {
+        *mode = CAMERA_CONTROL_MODE_AUTO;
+        return 0;
+    }
+    if (strcmp(value, "manual") == 0) {
+        *mode = CAMERA_CONTROL_MODE_MANUAL;
+        return 0;
+    }
+    return -1;
+}
+
+static int parse_camera_control_value(const char *text, int64_t *value)
+{
+    char *end = NULL;
+    long long parsed;
+    if (!text || !value || !text[0]) return -1;
+    errno = 0;
+    parsed = strtoll(text, &end, 10);
+    if (errno || !end || *end != '\0') return -1;
+    *value = (int64_t)parsed;
+    return 0;
+}
+
+static int parse_positive_int(const char *text, int *value)
+{
+    char *end = NULL;
+    long parsed;
+    if (!text || !value || !text[0]) return -1;
+    errno = 0;
+    parsed = strtol(text, &end, 10);
+    if (errno || !end || *end != '\0' || parsed <= 0 || parsed > INT_MAX) {
+        return -1;
+    }
+    *value = (int)parsed;
+    return 0;
+}
+
+static int normalize_camera_control_profile(camera_control_profile_t *profile)
+{
+    int has_red;
+    int has_blue;
+    if (!profile) return -1;
+    if (profile->mask & CAMERA_CONTROL_PROFILE_EXPOSURE_VALUE) {
+        if (!(profile->mask & CAMERA_CONTROL_PROFILE_EXPOSURE_MODE)) {
+            profile->exposure_mode = CAMERA_CONTROL_MODE_MANUAL;
+            profile->mask |= CAMERA_CONTROL_PROFILE_EXPOSURE_MODE;
+        } else if (profile->exposure_mode == CAMERA_CONTROL_MODE_AUTO) {
+            return -1;
+        }
+    }
+    if (profile->mask & CAMERA_CONTROL_PROFILE_GAIN_VALUE) {
+        if (!(profile->mask & CAMERA_CONTROL_PROFILE_GAIN_MODE)) {
+            profile->gain_mode = CAMERA_CONTROL_MODE_MANUAL;
+            profile->mask |= CAMERA_CONTROL_PROFILE_GAIN_MODE;
+        } else if (profile->gain_mode == CAMERA_CONTROL_MODE_AUTO) {
+            return -1;
+        }
+    }
+    has_red = !!(profile->mask & CAMERA_CONTROL_PROFILE_RED_BALANCE);
+    has_blue = !!(profile->mask & CAMERA_CONTROL_PROFILE_BLUE_BALANCE);
+    if (has_red != has_blue ||
+        ((profile->mask & CAMERA_CONTROL_PROFILE_WHITE_BALANCE_VALUE) &&
+         has_red)) {
+        return -1;
+    }
+    if (profile->mask & (CAMERA_CONTROL_PROFILE_WHITE_BALANCE_VALUE |
+                         CAMERA_CONTROL_PROFILE_RED_BALANCE |
+                         CAMERA_CONTROL_PROFILE_BLUE_BALANCE)) {
+        if (!(profile->mask & CAMERA_CONTROL_PROFILE_WHITE_BALANCE_MODE)) {
+            profile->white_balance_mode = CAMERA_CONTROL_MODE_MANUAL;
+            profile->mask |= CAMERA_CONTROL_PROFILE_WHITE_BALANCE_MODE;
+        } else if (profile->white_balance_mode == CAMERA_CONTROL_MODE_AUTO) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static void log_camera_controls(camera_controls_t *controls)
+{
+    camera_controls_snapshot_t snapshot;
+    size_t supported = 0;
+    if (camera_controls_snapshot(controls, &snapshot) < 0) {
+        LOG_WARN("camera_controls: cannot query capabilities on %s\n",
+                 controls->device_name);
+        return;
+    }
+    for (size_t i = 0; i < snapshot.control_count; i++) {
+        const camera_control_info_t *info = &snapshot.controls[i];
+        if (!info->supported) continue;
+        supported++;
+        LOG_INFO("camera_control: %s cid=0x%08x range=%lld..%lld "
+                 "step=%llu current=%s%lld%s\n",
+                 info->key, info->v4l2_id,
+                 (long long)info->minimum, (long long)info->maximum,
+                 (unsigned long long)info->step,
+                 info->current_valid ? "" : "unavailable(",
+                 (long long)info->current_value,
+                 info->current_valid ? "" : ")");
+    }
+    LOG_INFO("camera_controls: node=%s supported=%zu/%zu\n",
+             snapshot.device_name, supported, snapshot.control_count);
 }
 
 /*
@@ -385,6 +559,82 @@ static int parse_named_options(app_config_t *cfg, int argc, char *argv[], int st
             }
             cfg->record_dir = argv[i + 1];
             i += 2;
+        } else if (strcmp(argv[i], "--camera-control-device") == 0) {
+            if (i + 1 >= argc) return -1;
+            cfg->camera_control_device = argv[i + 1];
+            i += 2;
+        } else if (strcmp(argv[i], "--exposure-mode") == 0) {
+            if (i + 1 >= argc ||
+                parse_camera_control_mode(argv[i + 1],
+                    &cfg->camera_control_profile.exposure_mode) < 0) {
+                return -1;
+            }
+            cfg->camera_control_profile.mask |=
+                CAMERA_CONTROL_PROFILE_EXPOSURE_MODE;
+            i += 2;
+        } else if (strcmp(argv[i], "--exposure") == 0) {
+            if (i + 1 >= argc ||
+                parse_camera_control_value(argv[i + 1],
+                    &cfg->camera_control_profile.exposure) < 0) {
+                return -1;
+            }
+            cfg->camera_control_profile.mask |=
+                CAMERA_CONTROL_PROFILE_EXPOSURE_VALUE;
+            i += 2;
+        } else if (strcmp(argv[i], "--gain-mode") == 0) {
+            if (i + 1 >= argc ||
+                parse_camera_control_mode(argv[i + 1],
+                    &cfg->camera_control_profile.gain_mode) < 0) {
+                return -1;
+            }
+            cfg->camera_control_profile.mask |=
+                CAMERA_CONTROL_PROFILE_GAIN_MODE;
+            i += 2;
+        } else if (strcmp(argv[i], "--gain") == 0) {
+            if (i + 1 >= argc ||
+                parse_camera_control_value(argv[i + 1],
+                    &cfg->camera_control_profile.gain) < 0) {
+                return -1;
+            }
+            cfg->camera_control_profile.mask |=
+                CAMERA_CONTROL_PROFILE_GAIN_VALUE;
+            i += 2;
+        } else if (strcmp(argv[i], "--wb-mode") == 0) {
+            if (i + 1 >= argc ||
+                parse_camera_control_mode(argv[i + 1],
+                    &cfg->camera_control_profile.white_balance_mode) < 0) {
+                return -1;
+            }
+            cfg->camera_control_profile.mask |=
+                CAMERA_CONTROL_PROFILE_WHITE_BALANCE_MODE;
+            i += 2;
+        } else if (strcmp(argv[i], "--wb-temperature") == 0) {
+            if (i + 1 >= argc ||
+                parse_camera_control_value(argv[i + 1],
+                    &cfg->camera_control_profile.white_balance_temperature) < 0) {
+                return -1;
+            }
+            cfg->camera_control_profile.mask |=
+                CAMERA_CONTROL_PROFILE_WHITE_BALANCE_VALUE;
+            i += 2;
+        } else if (strcmp(argv[i], "--red-balance") == 0) {
+            if (i + 1 >= argc ||
+                parse_camera_control_value(argv[i + 1],
+                    &cfg->camera_control_profile.red_balance) < 0) {
+                return -1;
+            }
+            cfg->camera_control_profile.mask |=
+                CAMERA_CONTROL_PROFILE_RED_BALANCE;
+            i += 2;
+        } else if (strcmp(argv[i], "--blue-balance") == 0) {
+            if (i + 1 >= argc ||
+                parse_camera_control_value(argv[i + 1],
+                    &cfg->camera_control_profile.blue_balance) < 0) {
+                return -1;
+            }
+            cfg->camera_control_profile.mask |=
+                CAMERA_CONTROL_PROFILE_BLUE_BALANCE;
+            i += 2;
         } else {
             return -1;
         }
@@ -412,38 +662,46 @@ static int parse_named_options(app_config_t *cfg, int argc, char *argv[], int st
  */
 static int parse_args(int argc, char *argv[], app_config_t *cfg)
 {
-    int option_start = 5;
+    int index = 1;
 
     app_config_set_defaults(cfg);
 
-    if (argc == 2 && strcmp(argv[1], "-h") == 0) {
+    if (argc == 2 &&
+        (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0)) {
         return 1;
     }
 
-    if (argc >= 2) {
-        cfg->dev_name = argv[1];
+    if (index < argc && argv[index][0] != '-') {
+        cfg->dev_name = argv[index++];
     }
-    if (argc >= 4) {
-        cfg->width = atoi(argv[2]);
-        cfg->height = atoi(argv[3]);
+    if (index < argc && argv[index][0] != '-') {
+        if (index + 1 >= argc || argv[index + 1][0] == '-' ||
+            parse_positive_int(argv[index], &cfg->width) < 0 ||
+            parse_positive_int(argv[index + 1], &cfg->height) < 0) {
+            return -1;
+        }
+        index += 2;
     }
-    if (argc >= 5) {
-        cfg->fps = atoi(argv[4]);
+    if (index < argc && argv[index][0] != '-') {
+        if (parse_positive_int(argv[index], &cfg->fps) < 0) return -1;
+        index++;
     }
 
     /*
      * 兼容旧用法：
      * ./rk_capture_demo /dev/video0 1280 720 30 192.168.1.10 5000
      */
-    if (argc >= 7 && argv[5][0] != '-') {
-        cfg->udp_host = argv[5];
-        cfg->udp_port = atoi(argv[6]);
-        option_start = 7;
-    } else if (argc == 6 && argv[5][0] != '-') {
-        return -1;
+    if (index < argc && argv[index][0] != '-') {
+        if (index + 1 >= argc || argv[index + 1][0] == '-' ||
+            parse_positive_int(argv[index + 1], &cfg->udp_port) < 0) {
+            return -1;
+        }
+        cfg->udp_host = argv[index];
+        index += 2;
     }
 
-    return parse_named_options(cfg, argc, argv, option_start);
+    if (parse_named_options(cfg, argc, argv, index) < 0) return -1;
+    return normalize_camera_control_profile(&cfg->camera_control_profile);
 }
 
 /* =========================
@@ -489,10 +747,10 @@ int main(int argc, char *argv[])
         if (recording_storage_resolve("auto", automatic_record_directory,
                                       sizeof(automatic_record_directory)) < 0) {
             snprintf(automatic_record_directory,
-                     sizeof(automatic_record_directory), "./recordings");
-            LOG_WARN("recording: no writable storage detected; using %s as "
-                     "fallback (recording may be unavailable)\n",
-                     automatic_record_directory);
+                     sizeof(automatic_record_directory),
+                     "/media/sdcard0/recordings");
+            LOG_WARN("recording: no verified external SD is mounted; "
+                     "recording remains disabled until one is available\n");
         } else {
             LOG_INFO("recording: auto-selected directory %s\n",
                     automatic_record_directory);
@@ -533,6 +791,7 @@ int main(int argc, char *argv[])
     }
 
     camera_context_t camera;
+    camera_controls_t camera_controls = CAMERA_CONTROLS_INITIALIZER;
     camera_config_t cfg = {
         .dev_name = args.dev_name,
         .width = args.width,
@@ -550,6 +809,40 @@ int main(int argc, char *argv[])
         return -1;
     }
 
+    /*
+     * 控制节点拥有独立 fd，不依赖 camera_context/frame_queue。格式初始化完成后
+     * 再查询范围，避免部分驱动在 S_FMT 时重置或改变控制能力。
+     */
+    {
+        const char *control_device = args.camera_control_device
+                                         ? args.camera_control_device
+                                         : args.dev_name;
+        int controls_required = args.camera_control_device != NULL ||
+                                args.camera_control_profile.mask != 0;
+        int result = camera_controls_init(&camera_controls, control_device);
+        if (result < 0) {
+            LOG_WARN("camera_controls: cannot open %s: %s\n", control_device,
+                     camera_control_result_string(result));
+            if (controls_required) {
+                camera_deinit(&camera);
+                frame_queue_destroy(queue);
+                return -1;
+            }
+        } else {
+            if (args.camera_control_profile.mask &&
+                (result = camera_controls_apply_profile(
+                     &camera_controls, &args.camera_control_profile)) < 0) {
+                LOG_ERROR("camera_controls: startup profile rejected: %s\n",
+                          camera_control_result_string(result));
+                camera_controls_deinit(&camera_controls);
+                camera_deinit(&camera);
+                frame_queue_destroy(queue);
+                return -1;
+            }
+            log_camera_controls(&camera_controls);
+        }
+    }
+
 #ifdef ENABLE_JPEG_PREVIEW
     preview_frame_store_t preview_store;
     jpeg_preview_t jpeg_preview;
@@ -564,6 +857,7 @@ int main(int argc, char *argv[])
     };
     if (preview_frame_store_init(&preview_store) < 0) {
         LOG_ERROR("preview_frame_store_init failed\n");
+        camera_controls_deinit(&camera_controls);
         camera_deinit(&camera);
         frame_queue_destroy(queue);
         return -1;
@@ -571,6 +865,7 @@ int main(int argc, char *argv[])
     if (jpeg_preview_init(&jpeg_preview, &preview_cfg) < 0) {
         LOG_ERROR("jpeg_preview_init failed\n");
         preview_frame_store_deinit(&preview_store);
+        camera_controls_deinit(&camera_controls);
         camera_deinit(&camera);
         frame_queue_destroy(queue);
         return -1;
@@ -600,6 +895,7 @@ int main(int argc, char *argv[])
             jpeg_preview_deinit(&jpeg_preview);
             preview_frame_store_deinit(&preview_store);
 #endif
+            camera_controls_deinit(&camera_controls);
             camera_deinit(&camera);
             frame_queue_destroy(queue);
             return -1;
@@ -624,6 +920,8 @@ int main(int argc, char *argv[])
             .rtsp_port = args.rtsp_port,
             .rtsp_path = args.rtsp_path,
             .record_dir = args.record_dir,
+            .recording_storage_validator = validate_pinned_recording_storage,
+            .recording_storage_validator_opaque = NULL,
         };
 
         if (mpp_h264_rtsp_init(&rtsp_streamer, &rtsp_cfg) < 0) {
@@ -633,6 +931,7 @@ int main(int argc, char *argv[])
             jpeg_preview_deinit(&jpeg_preview);
             preview_frame_store_deinit(&preview_store);
 #endif
+            camera_controls_deinit(&camera_controls);
             camera_deinit(&camera);
             frame_queue_destroy(queue);
             return -1;
@@ -654,6 +953,7 @@ int main(int argc, char *argv[])
         jpeg_preview_deinit(&jpeg_preview);
         preview_frame_store_deinit(&preview_store);
 #endif
+        camera_controls_deinit(&camera_controls);
         camera_deinit(&camera);
         frame_queue_destroy(queue);
         return -1;
@@ -684,6 +984,37 @@ int main(int argc, char *argv[])
         .streamer = &rtsp_streamer,
         .stats = &app_stats,
     };
+    {
+        const char *configured_path = getenv("RK_CAPTURE_STORAGE_CONFIG");
+        recording_storage_policy_config_t policy;
+        int load_result;
+        if (configured_path && configured_path[0]) {
+            snprintf(http_media_context.storage_policy_path,
+                     sizeof(http_media_context.storage_policy_path), "%s",
+                     configured_path);
+        } else if (access("/userdata", W_OK) == 0) {
+            snprintf(http_media_context.storage_policy_path,
+                     sizeof(http_media_context.storage_policy_path),
+                     "/userdata/rk_capture_storage.conf");
+        } else {
+            snprintf(http_media_context.storage_policy_path,
+                     sizeof(http_media_context.storage_policy_path),
+                     "./rk_capture_storage.conf");
+        }
+        load_result = recording_storage_policy_load(
+            http_media_context.storage_policy_path, &policy);
+        if (rtsp_enabled && load_result > 0) {
+            if (mpp_h264_rtsp_set_storage_policy(
+                    &rtsp_streamer, policy.full_policy,
+                    policy.minimum_free_bytes) == 0) {
+                LOG_INFO("recording: loaded storage policy from %s\n",
+                         http_media_context.storage_policy_path);
+            }
+        } else if (load_result < 0) {
+            LOG_WARN("recording: ignoring invalid storage policy file %s\n",
+                     http_media_context.storage_policy_path);
+        }
+    }
     snprintf(http_media_context.recording_target_id,
              sizeof(http_media_context.recording_target_id), "%s",
              initial_record_target);
@@ -692,11 +1023,19 @@ int main(int argc, char *argv[])
     http_control_server_config_t http_cfg = {
         .port = args.http_port,
         .stats = &app_stats,
+        .camera_controls_snapshot = camera_controls.initialized
+                                        ? http_camera_controls_snapshot : NULL,
+        .camera_control_update = camera_controls.initialized
+                                     ? http_camera_control_update : NULL,
+        .camera_control_opaque = camera_controls.initialized
+                                     ? &camera_controls : NULL,
 #ifdef ENABLE_MPP_RTSP
         .request_idr = rtsp_enabled ? http_request_idr : NULL,
         .start_recording = rtsp_enabled ? http_start_recording : NULL,
         .stop_recording = rtsp_enabled ? http_stop_recording : NULL,
         .set_record_directory = rtsp_enabled ? http_set_record_directory : NULL,
+        .validate_record_path = rtsp_enabled ? validate_recording_storage : NULL,
+        .record_path_validator_opaque = NULL,
         .storage_snapshot = rtsp_enabled ? http_storage_snapshot : NULL,
         .set_storage_policy = rtsp_enabled ? http_set_storage_policy : NULL,
         .eject_storage = rtsp_enabled ? http_eject_storage : NULL,
@@ -709,6 +1048,8 @@ int main(int argc, char *argv[])
         .start_recording = NULL,
         .stop_recording = NULL,
         .set_record_directory = NULL,
+        .validate_record_path = NULL,
+        .record_path_validator_opaque = NULL,
         .storage_snapshot = NULL,
         .set_storage_policy = NULL,
         .eject_storage = NULL,
@@ -734,6 +1075,7 @@ int main(int argc, char *argv[])
         jpeg_preview_deinit(&jpeg_preview);
         preview_frame_store_deinit(&preview_store);
 #endif
+        camera_controls_deinit(&camera_controls);
         camera_deinit(&camera);
         frame_queue_destroy(queue);
         return -1;
@@ -756,6 +1098,7 @@ int main(int argc, char *argv[])
         jpeg_preview_deinit(&jpeg_preview);
         preview_frame_store_deinit(&preview_store);
 #endif
+        camera_controls_deinit(&camera_controls);
         camera_deinit(&camera);
         frame_queue_destroy(queue);
         return -1;
@@ -910,6 +1253,7 @@ int main(int argc, char *argv[])
     preview_frame_store_deinit(&preview_store);
 #endif
 
+    camera_controls_deinit(&camera_controls);
     camera_deinit(&camera);
 #ifdef ENABLE_MPP_RTSP
     mpp_h264_rtsp_deinit(&rtsp_streamer);

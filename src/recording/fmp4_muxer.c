@@ -27,7 +27,7 @@ typedef struct annexb_cursor {
 static void annexb_cursor_init(annexb_cursor_t *cursor,
                                const void *data, size_t size)
 {
-    size_t start_code_size = 0;
+    int start_code_size = 0;
     cursor->data = data;
     cursor->end = cursor->data + size;
     cursor->next = find_start_code(cursor->data, cursor->end,
@@ -40,8 +40,8 @@ static int annexb_cursor_next(annexb_cursor_t *cursor,
 {
     const uint8_t *start;
     const uint8_t *end;
-    size_t start_code_size = 0;
-    size_t next_start_code_size = 0;
+    int start_code_size = 0;
+    int next_start_code_size = 0;
 
     if (cursor->raw_pending) {
         cursor->raw_pending = 0;

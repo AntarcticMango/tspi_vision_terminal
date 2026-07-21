@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <dirent.h>
 #include <stdio.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -76,10 +77,44 @@ static void remove_files(char paths[][H264_RECORDER_PATH_MAX], int count)
     for (int i = 0; i < count; i++) assert(unlink(paths[i]) == 0);
 }
 
+static int validate_test_storage(const char *directory, void *opaque)
+{
+    atomic_int *available = opaque;
+    (void)directory;
+    return atomic_load(available) ? 0 : H264_RECORDER_STORAGE_LOST;
+}
+
+static void wait_until_inactive(h264_recorder_t *recorder)
+{
+    for (int i = 0; i < 200 && h264_recorder_is_active(recorder); i++) {
+        usleep(10000);
+    }
+    assert(!h264_recorder_is_active(recorder));
+}
+
+static void remove_directory_entries(const char *directory)
+{
+    DIR *dir = opendir(directory);
+    struct dirent *entry;
+    assert(dir != NULL);
+    while ((entry = readdir(dir)) != NULL) {
+        char path[H264_RECORDER_PATH_MAX + 256];
+        int length;
+        if (strcmp(entry->d_name, ".") == 0 ||
+            strcmp(entry->d_name, "..") == 0) continue;
+        length = snprintf(path, sizeof(path), "%s/%s", directory,
+                          entry->d_name);
+        assert(length >= 0 && (size_t)length < sizeof(path));
+        assert(unlink(path) == 0);
+    }
+    assert(closedir(dir) == 0);
+}
+
 int main(void)
 {
     char directory[] = "/tmp/h264_recorder_test_XXXXXX";
     char second_directory[H264_RECORDER_PATH_MAX];
+    char unavailable_directory[H264_RECORDER_PATH_MAX];
     char paths[8][H264_RECORDER_PATH_MAX];
     h264_recorder_t recorder;
     h264_recorder_snapshot_t snapshot;
@@ -95,9 +130,12 @@ int main(void)
     const unsigned char predicted[] = {0, 0, 0, 1, 0x41, 0x9a, 0x20};
     h264_recorder_config_t config;
     int file_count;
+    atomic_int storage_available = 1;
 
     assert(mkdtemp(directory) != NULL);
     snprintf(second_directory, sizeof(second_directory), "%s/second", directory);
+    snprintf(unavailable_directory, sizeof(unavailable_directory),
+             "%s/unavailable", directory);
     memset(&config, 0, sizeof(config));
     config.directory = directory;
     config.width = 640;
@@ -106,6 +144,8 @@ int main(void)
     config.segment_duration_seconds = 2;
     config.codec_extra_data = extra;
     config.codec_extra_data_size = sizeof(extra);
+    config.storage_validator = validate_test_storage;
+    config.storage_validator_opaque = &storage_available;
 
     assert(h264_recorder_init(&recorder, &config) == 0);
     assert(h264_recorder_start(&recorder) == 0);
@@ -149,6 +189,31 @@ int main(void)
     assert(file_count == 1);
     verify_fragmented_mp4(paths[0]);
     remove_files(paths, file_count);
+
+    /* 挂载校验失败发生在 mkdir 前，不能在失效挂载点下创建普通目录。 */
+    atomic_store(&storage_available, 0);
+    assert(h264_recorder_set_directory(&recorder, unavailable_directory) < 0);
+    assert(access(unavailable_directory, F_OK) != 0);
+
+    /* 录像过程中热拔卡：下一次周期校验停止写入并关闭当前 fd。 */
+    atomic_store(&storage_available, 1);
+    assert(h264_recorder_start(&recorder) == 0);
+    assert(h264_recorder_push(&recorder, idr, sizeof(idr)) == 0);
+    for (int i = 0; i < 200; i++) {
+        h264_recorder_snapshot(&recorder, &snapshot);
+        if (snapshot.packets_written >= 7) break;
+        usleep(10000);
+    }
+    h264_recorder_snapshot(&recorder, &snapshot);
+    assert(snapshot.packets_written >= 7);
+    atomic_store(&storage_available, 0);
+    sleep(1);
+    assert(h264_recorder_push(&recorder, predicted, sizeof(predicted)) == 0);
+    wait_until_inactive(&recorder);
+    h264_recorder_snapshot(&recorder, &snapshot);
+    assert(snapshot.write_errors == 1);
+    assert(h264_recorder_stop(&recorder) < 0);
+    remove_directory_entries(second_directory);
 
     h264_recorder_deinit(&recorder);
     assert(rmdir(second_directory) == 0);
