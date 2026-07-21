@@ -24,9 +24,10 @@ OBJS := $(BUILD_DIR)/app/main.o \
 # ── 编译模式 ────────────────────────────────────────────────
 
 DEBUG ?= 0
+ENABLE_MPP_RTSP ?= 1
 ENABLE_HTTP_CONTROL ?= 1
 ENABLE_JPEG_PREVIEW ?= 1
-ENABLE_AUDIO_RECORDING ?= 0
+ENABLE_AUDIO_RECORDING ?= 1
 
 CPPFLAGS += --sysroot=$(SYSROOT)
 CPPFLAGS += -Isrc
@@ -196,6 +197,17 @@ test-recording-hotplug: $(HOST_TEST_BUILD_DIR)/h264_recorder_test
 
 test-storage: test-recording-storage test-recording-hotplug
 
+$(HOST_TEST_BUILD_DIR)/rtsp_av_sync_test: tests/rtsp_av_sync_test.c \
+        src/streaming/rtsp_h264_server.c src/streaming/rtsp_h264_server.h \
+        src/common/utils.c src/common/utils.h
+	mkdir -p $(HOST_TEST_BUILD_DIR)
+	$(HOST_CC) -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Werror -O0 -g3 \
+		-pthread -Isrc -o $@ tests/rtsp_av_sync_test.c \
+		src/streaming/rtsp_h264_server.c src/common/utils.c
+
+test-rtsp-av-sync: $(HOST_TEST_BUILD_DIR)/rtsp_av_sync_test
+	$(HOST_TEST_BUILD_DIR)/rtsp_av_sync_test
+
 print:
 	@echo "CC              = $(CC)"
 	@echo "SYSROOT         = $(SYSROOT)"
@@ -213,4 +225,5 @@ print:
 -include $(DEPS)
 
 .PHONY: clean print debug release test-camera-controls test-fmp4 \
-	test-recording-storage test-recording-hotplug test-storage
+	test-recording-storage test-recording-hotplug test-storage \
+	test-rtsp-av-sync

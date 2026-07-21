@@ -64,6 +64,18 @@ void app_stats_update_pipeline(app_stats_t *stats,
     pthread_mutex_unlock(&stats->mutex);
 }
 
+void app_stats_update_audio_rtp(app_stats_t *stats,
+                                unsigned long packets_sent,
+                                unsigned long bytes_sent,
+                                unsigned long dropped)
+{
+    pthread_mutex_lock(&stats->mutex);
+    stats->values.audio_rtp_packets_sent = packets_sent;
+    stats->values.audio_rtp_bytes_sent = bytes_sent;
+    stats->values.audio_rtp_dropped = dropped;
+    pthread_mutex_unlock(&stats->mutex);
+}
+
 /* 只有 IDR 回调成功后才累计控制请求，因此该值代表已接受请求数。 */
 unsigned long app_stats_record_idr_request(app_stats_t *stats)
 {

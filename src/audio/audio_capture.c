@@ -121,7 +121,7 @@ static int deliver_packet(audio_capture_t *capture, const uint8_t *packet,
     if (result < 0) {
         capture->encode_errors++;
         snprintf(capture->last_error, sizeof(capture->last_error),
-                 "audio recorder queue rejected AAC packet");
+                 "audio consumer queue rejected AAC packet");
     } else {
         capture->aac_packets++;
         capture->aac_bytes += (unsigned long)packet_size;

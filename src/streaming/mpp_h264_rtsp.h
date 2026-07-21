@@ -138,6 +138,11 @@ unsigned long mpp_h264_rtsp_encode_errors(const mpp_h264_rtsp_t *streamer);
 /* 返回底层 RTSP/RTP 实际发送的 RTP 包数量。 */
 unsigned long mpp_h264_rtsp_rtp_packets_sent(const mpp_h264_rtsp_t *streamer);
 
+/* 返回底层 RTSP/RTP 音频 RTP 包数、字节数和丢包数。 */
+unsigned long mpp_h264_rtsp_audio_rtp_packets_sent(const mpp_h264_rtsp_t *streamer);
+unsigned long mpp_h264_rtsp_audio_rtp_bytes_sent(const mpp_h264_rtsp_t *streamer);
+unsigned long mpp_h264_rtsp_audio_rtp_dropped(const mpp_h264_rtsp_t *streamer);
+
 /* 返回当前 RTSP 在线/播放客户端的线程安全快照。 */
 int mpp_h264_rtsp_clients_snapshot(mpp_h264_rtsp_t *streamer,
                                    rtsp_h264_clients_snapshot_t *snapshot);

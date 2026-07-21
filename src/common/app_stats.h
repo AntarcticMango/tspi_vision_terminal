@@ -21,6 +21,9 @@ typedef struct app_stats_snapshot {
     unsigned long encode_errors;
     int rtsp_enabled;
     unsigned long rtp_packets_sent;
+    unsigned long audio_rtp_packets_sent;
+    unsigned long audio_rtp_bytes_sent;
+    unsigned long audio_rtp_dropped;
     unsigned long control_idr_requests;
     unsigned long control_restart_requests;
     int recording_active;
@@ -82,6 +85,11 @@ void app_stats_update_pipeline(app_stats_t *stats,
                                unsigned long encode_packets_out,
                                unsigned long encode_errors,
                                unsigned long rtp_packets_sent);
+/* 更新音频 RTP 包数、字节数和丢包数。 */
+void app_stats_update_audio_rtp(app_stats_t *stats,
+                                unsigned long packets_sent,
+                                unsigned long bytes_sent,
+                                unsigned long dropped);
 /* 记录一次已接受的 HTTP IDR 命令，并返回递增后的累计值。 */
 unsigned long app_stats_record_idr_request(app_stats_t *stats);
 /* 记录一次已接受的重启推流请求，并返回累计值。 */

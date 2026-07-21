@@ -16,21 +16,12 @@
 /*
  * mpp_ret_ok
  * 统一检查 MPP_RET，失败时打印当前操作名，减少重复错误处理。
- *
- * 参数:
- *   ret  MPP API 返回码。
- *   what 当前检查的操作名，用于错误日志。
- *
- * 返回值:
- *   0  表示 ret == MPP_OK。
- *  -1  表示 MPP 调用失败。
  */
 static int mpp_ret_ok(MPP_RET ret, const char *what)
 {
     if (ret == MPP_OK) {
         return 0;
     }
-
     LOG_ERROR("mpp_h264_rtsp: %s failed, ret=%d\n", what, ret);
     return -1;
 }
@@ -38,34 +29,15 @@ static int mpp_ret_ok(MPP_RET ret, const char *what)
 /*
  * mpp_h264_rtsp_request_idr_cb
  * RTSP PLAY 后由 RTSP 层回调，标记编码链路需要尽快输出 IDR。
- *
- * 参数:
- *   opaque 回调上下文，实际类型是 mpp_h264_rtsp_t *。
- *
- * 返回值:
- *   无。
  */
 static void mpp_h264_rtsp_request_idr_cb(void *opaque)
 {
     mpp_h264_rtsp_t *streamer = (mpp_h264_rtsp_t *)opaque;
-
     if (mpp_h264_rtsp_request_idr(streamer) == 0) {
         LOG_INFO("mpp_h264_rtsp: IDR requested after RTSP PLAY\n");
     }
 }
 
-/*
- * mpp_h264_rtsp_request_idr
- * 供 RTSP PLAY 回调和 HTTP 控制线程共用的异步 IDR 请求入口。
- *
- * 本函数不直接调用 MPP 编码 API，只在互斥锁保护下设置待处理标志；真正的
- * reset/IDR 操作由编码主线程在 mpp_h264_rtsp_send_frame 中消费，避免多个线程
- * 同时操作 MPP 上下文。
- *
- * 返回值:
- *   0  请求已记录，编码线程会在后续帧处理。
- *  -1  编码器上下文未初始化或正在退出。
- */
 int mpp_h264_rtsp_request_idr(mpp_h264_rtsp_t *streamer)
 {
     if (!streamer || !streamer->idr_mutex_initialized) {
@@ -100,43 +72,33 @@ static int mpp_h264_rtsp_take_restart_request(mpp_h264_rtsp_t *streamer)
     return pending;
 }
 
+/*
+ * mpp_h264_rtsp_record_start
+ * 开始 fMP4 录像。音频采集已在初始化时启动，不在此处启停。
+ */
 int mpp_h264_rtsp_record_start(mpp_h264_rtsp_t *streamer)
 {
     int result;
     if (!streamer || !streamer->recorder.initialized) return -1;
     pthread_mutex_lock(&streamer->record_mutex);
-#ifdef ENABLE_AUDIO_RECORDING
-    if (streamer->audio_enabled &&
-        audio_capture_start(&streamer->audio_capture) < 0) {
-        LOG_ERROR("mpp_h264_rtsp: audio capture cannot start\n");
-        pthread_mutex_unlock(&streamer->record_mutex);
-        return -1;
-    }
-#endif
     result = h264_recorder_start(&streamer->recorder);
     if (result == 0) result = mpp_h264_rtsp_request_idr(streamer);
     if (result < 0) {
-#ifdef ENABLE_AUDIO_RECORDING
-        if (streamer->audio_enabled) {
-            (void)audio_capture_stop(&streamer->audio_capture);
-        }
-#endif
         (void)h264_recorder_stop(&streamer->recorder);
     }
     pthread_mutex_unlock(&streamer->record_mutex);
     return result;
 }
 
+/*
+ * mpp_h264_rtsp_record_stop
+ * 停止 fMP4 录像。音频采集继续运行，保持 RTSP 音频推流。
+ */
 int mpp_h264_rtsp_record_stop(mpp_h264_rtsp_t *streamer)
 {
     int result;
     if (!streamer || !streamer->recorder.initialized) return -1;
     pthread_mutex_lock(&streamer->record_mutex);
-#ifdef ENABLE_AUDIO_RECORDING
-    if (streamer->audio_enabled) {
-        (void)audio_capture_stop(&streamer->audio_capture);
-    }
-#endif
     result = h264_recorder_stop(&streamer->recorder);
     pthread_mutex_unlock(&streamer->record_mutex);
     return result;
@@ -165,12 +127,32 @@ int mpp_h264_rtsp_set_storage_policy(mpp_h264_rtsp_t *streamer,
 }
 
 #ifdef ENABLE_AUDIO_RECORDING
-static int record_audio_packet(void *opaque, const void *data, size_t size,
+/*
+ * fanout_audio_packet
+ * AAC 音频分发器：同一份 AAC 数据同时送入 fMP4 录像和 RTSP/RTP 推流。
+ * 录像器未启动时忽略录像写入；RTSP 无音频客户端时忽略 RTP 发送。
+ */
+static int fanout_audio_packet(void *opaque, const void *data, size_t size,
                                int64_t pts_us, uint32_t duration_samples)
 {
     mpp_h264_rtsp_t *streamer = opaque;
-    return h264_recorder_push_audio(&streamer->recorder, data, size, pts_us,
-                                    duration_samples);
+    int recorder_ok = 0;
+    int rtsp_ok = 0;
+
+    /* 分发到 fMP4 录像器（录像未启动时内部忽略） */
+    recorder_ok = h264_recorder_push_audio(&streamer->recorder, data, size,
+                                           pts_us, duration_samples);
+
+    /* 分发到 RTSP/RTP 音频队列（无音频客户端时内部忽略） */
+    rtsp_ok = rtsp_h264_server_send_audio(&streamer->rtsp_server,
+                                          data, size, pts_us);
+
+    /* 只要有一个消费者成功就返回 0；
+     * 两个都失败时才报告错误（例如两个队列都满了） */
+    if (recorder_ok < 0 && rtsp_ok < 0) {
+        return -1;
+    }
+    return 0;
 }
 
 void mpp_h264_rtsp_audio_snapshot(mpp_h264_rtsp_t *streamer,
@@ -181,6 +163,11 @@ void mpp_h264_rtsp_audio_snapshot(mpp_h264_rtsp_t *streamer,
                            snapshot);
 }
 
+/*
+ * stop_recording_if_av_state_mismatched
+ * 检测音视频录像状态不一致并修复。
+ * 注意：音频采集线程独立运行，录像器可能独立停止。
+ */
 static void stop_recording_if_av_state_mismatched(
     mpp_h264_rtsp_t *streamer)
 {
@@ -190,98 +177,56 @@ static void stop_recording_if_av_state_mismatched(
     pthread_mutex_lock(&streamer->record_mutex);
     recording_active = h264_recorder_is_active(&streamer->recorder);
     audio_running = audio_capture_is_running(&streamer->audio_capture);
-    if (recording_active != audio_running) {
-        LOG_ERROR("mpp_h264_rtsp: audio/video recording state diverged; "
+    if (recording_active && !audio_running) {
+        LOG_ERROR("mpp_h264_rtsp: audio capture stopped while recording; "
                   "finalizing current recording\n");
-        (void)audio_capture_stop(&streamer->audio_capture);
         (void)h264_recorder_stop(&streamer->recorder);
     }
     pthread_mutex_unlock(&streamer->record_mutex);
 }
 #endif
 
-/*
- * mpp_h264_rtsp_take_idr_request
- * 读取并清除待处理的 IDR 请求标志。
- *
- * 参数:
- *   streamer MPP + RTSP 推流上下文。
- *
- * 返回值:
- *   1 表示存在一次待处理 IDR 请求。
- *   0 表示没有请求或上下文不可用。
- */
 static int mpp_h264_rtsp_take_idr_request(mpp_h264_rtsp_t *streamer)
 {
     int pending = 0;
-
     if (!streamer || !streamer->idr_mutex_initialized) {
         return 0;
     }
-
     pthread_mutex_lock(&streamer->idr_mutex);
     pending = streamer->idr_request_pending;
     streamer->idr_request_pending = 0;
     pthread_mutex_unlock(&streamer->idr_mutex);
-
     return pending;
 }
 
-/*
- * mpp_h264_rtsp_take_debug_frame
- * 读取调试帧计数，决定当前帧是否打印详细 H.264/编码日志。
- *
- * 参数:
- *   streamer MPP + RTSP 推流上下文。
- *
- * 返回值:
- *   1 表示当前帧需要打印调试信息。
- *   0 表示不需要打印或上下文不可用。
- */
 static int mpp_h264_rtsp_take_debug_frame(mpp_h264_rtsp_t *streamer)
 {
     int enabled = 0;
-
     if (!streamer || !streamer->idr_mutex_initialized) {
         return 0;
     }
-
     pthread_mutex_lock(&streamer->idr_mutex);
     if (streamer->idr_debug_frames_remaining > 0) {
         streamer->idr_debug_frames_remaining--;
         enabled = 1;
     }
     pthread_mutex_unlock(&streamer->idr_mutex);
-
     return enabled;
 }
 
-/*
- * deinit_encoder
- * 释放 MPP 编码器相关资源，包括编码配置、buffer group 和 MPP 上下文。
- *
- * 参数:
- *   streamer MPP + RTSP 推流上下文。传入 NULL 时函数直接返回。
- *
- * 返回值:
- *   无。
- */
 static void deinit_encoder(mpp_h264_rtsp_t *streamer)
 {
     if (!streamer) {
         return;
     }
-
     if (streamer->enc_cfg) {
         mpp_enc_cfg_deinit(streamer->enc_cfg);
         streamer->enc_cfg = NULL;
     }
-
     if (streamer->frame_group) {
         mpp_buffer_group_put(streamer->frame_group);
         streamer->frame_group = NULL;
     }
-
     if (streamer->ctx) {
         mpp_destroy(streamer->ctx);
         streamer->ctx = NULL;
@@ -289,19 +234,6 @@ static void deinit_encoder(mpp_h264_rtsp_t *streamer)
     }
 }
 
-
-
-/*
- * debug_h264_packet_nals
- * 解析并打印一段 H.264 packet 中包含的 NAL 类型和大小。
- *
- * 参数:
- *   data H.264 packet 数据地址。
- *   size H.264 packet 数据大小。
- *
- * 返回值:
- *   无。
- */
 #ifdef DEBUG
 static void debug_h264_packet_nals(const uint8_t *data, size_t size)
 {
@@ -312,26 +244,22 @@ static void debug_h264_packet_nals(const uint8_t *data, size_t size)
 
     while (p < end) {
         int start_size = 0;
-        const uint8_t *start = find_h264_start_code(p, end, &start_size);
+        const uint8_t *start = find_start_code(p, end, &start_size);
         if (!start) {
             if (nal_count == 0 && p < end) {
                 uint8_t nal_type = p[0] & 0x1f;
                 LOG_DEBUG("mpp_h264_rtsp: debug packet raw_nal type=%u size=%zu\n",
-                        (unsigned int)nal_type,
-                        size);
+                        (unsigned int)nal_type, size);
             }
             break;
         }
-
         const uint8_t *nal = start + start_size;
         int next_start_size = 0;
-        const uint8_t *next = find_h264_start_code(nal, end, &next_start_size);
+        const uint8_t *next = find_start_code(nal, end, &next_start_size);
         const uint8_t *nal_end = next ? next : end;
-
         while (nal_end > nal && nal_end[-1] == 0x00) {
             nal_end--;
         }
-
         if (nal < nal_end) {
             uint8_t nal_type = nal[0] & 0x1f;
             nal_count++;
@@ -339,31 +267,16 @@ static void debug_h264_packet_nals(const uint8_t *data, size_t size)
                 saw_idr = 1;
             }
             LOG_DEBUG("mpp_h264_rtsp: debug packet nal[%d] type=%u size=%zu\n",
-                    nal_count,
-                    (unsigned int)nal_type,
-                    (size_t)(nal_end - nal));
+                    nal_count, (unsigned int)nal_type, (size_t)(nal_end - nal));
         }
-
         p = nal_end;
     }
 
     LOG_DEBUG("mpp_h264_rtsp: debug packet summary nal_count=%d saw_idr=%s\n",
-            nal_count,
-            saw_idr ? "yes" : "no");
+            nal_count, saw_idr ? "yes" : "no");
 }
 #endif
 
-/*
- * configure_encoder
- * 配置 MPP H.264 编码参数，包括 NV12 输入、CBR 码控、帧率、GOP 和 profile。
- *
- * 参数:
- *   streamer 已创建并初始化 MPP ctx/mpi 的推流上下文。
- *
- * 返回值:
- *   0  表示编码参数配置成功。
- *  -1  表示读取或写入 MPP 编码配置失败。
- */
 static int configure_encoder(mpp_h264_rtsp_t *streamer)
 {
     MPP_RET ret;
@@ -419,17 +332,6 @@ static int configure_encoder(mpp_h264_rtsp_t *streamer)
     return 0;
 }
 
-/*
- * init_encoder
- * 创建 MPP 编码上下文，初始化 AVC 编码器，并申请输入帧 buffer group。
- *
- * 参数:
- *   streamer 推流上下文，函数会初始化其中的 MPP ctx/mpi 和 frame_group。
- *
- * 返回值:
- *   0  表示编码器初始化成功。
- *  -1  表示 MPP 创建、初始化、配置或 buffer group 申请失败。
- */
 static int init_encoder(mpp_h264_rtsp_t *streamer)
 {
     MPP_RET ret;
@@ -456,17 +358,6 @@ static int init_encoder(mpp_h264_rtsp_t *streamer)
     return 0;
 }
 
-/*
- * reset_encoder_for_idr
- * 在已有编码输出后收到 PLAY 请求时，尝试 reset 编码器以便后续输出新 IDR。
- *
- * 参数:
- *   streamer MPP + RTSP 推流上下文。
- *
- * 返回值:
- *   0  表示 reset 成功。
- *  -1  表示上下文非法、reset 不可用或 reset 失败。
- */
 static int reset_encoder_for_idr(mpp_h264_rtsp_t *streamer)
 {
     MPP_RET ret;
@@ -474,7 +365,6 @@ static int reset_encoder_for_idr(mpp_h264_rtsp_t *streamer)
     if (!streamer) {
         return -1;
     }
-
     if (!streamer->ctx || !streamer->mpi || !streamer->mpi->reset) {
         LOG_WARN("mpp_h264_rtsp: warning: encoder reset unavailable\n");
         return -1;
@@ -491,22 +381,6 @@ static int reset_encoder_for_idr(mpp_h264_rtsp_t *streamer)
     return 0;
 }
 
-/*
- * read_encoder_extra_data
- * 读取编码器输出的 SPS/PPS extra data，供 RTSP SDP 描述使用。
- *
- * 参数:
- *   streamer MPP + RTSP 推流上下文。
- *   out_data 输出参数，成功读取时保存 malloc 得到的 extra data 拷贝。
- *   out_size 输出参数，保存 extra data 字节数。
- *
- * 返回值:
- *   0  表示读取流程完成；没有 extra data 时 out_data 为 NULL、out_size 为 0。
- *  -1  表示参数非法或内存分配失败。
- *
- * 注意:
- *   调用者负责 free(*out_data)。
- */
 static int read_encoder_extra_data(mpp_h264_rtsp_t *streamer,
                                    uint8_t **out_data,
                                    size_t *out_size)
@@ -517,7 +391,6 @@ static int read_encoder_extra_data(mpp_h264_rtsp_t *streamer,
     if (!out_data || !out_size) {
         return -1;
     }
-
     *out_data = NULL;
     *out_size = 0;
 
@@ -547,15 +420,8 @@ static int read_encoder_extra_data(mpp_h264_rtsp_t *streamer,
 
 /*
  * mpp_h264_rtsp_init
- * 初始化 MPP 编码器和 RTSP 服务；宽高必须来自实际摄像头输出格式。
- *
- * 参数:
- *   streamer 推流上下文，函数会初始化 MPP 编码器、IDR 锁和 RTSP 服务。
- *   cfg      编码和 RTSP 配置，包括宽高、fps、码率、端口和路径。
- *
- * 返回值:
- *   0  表示初始化成功。
- *  -1  表示参数非法、互斥锁初始化失败、MPP 初始化失败或 RTSP 初始化失败。
+ * 初始化顺序：MPP → FDK-AAC (取 AudioSpecificConfig) → RTSP 双轨 →
+ * fMP4 录像器 → 启动 ALSA 音频线程。
  */
 int mpp_h264_rtsp_init(mpp_h264_rtsp_t *streamer,
                        const mpp_h264_rtsp_config_t *cfg)
@@ -571,7 +437,8 @@ int mpp_h264_rtsp_init(mpp_h264_rtsp_t *streamer,
     streamer->ver_stride = MPP_ALIGN_16(cfg->height);
     streamer->fps = cfg->fps > 0 ? cfg->fps : 30;
     streamer->bitrate = cfg->bitrate > 0 ? cfg->bitrate : 4000000;
-    streamer->frame_size = (size_t)streamer->hor_stride * (size_t)streamer->ver_stride * 3 / 2;
+    streamer->frame_size = (size_t)streamer->hor_stride *
+                           (size_t)streamer->ver_stride * 3 / 2;
 
     if (pthread_mutex_init(&streamer->idr_mutex, NULL) == 0) {
         streamer->idr_mutex_initialized = 1;
@@ -587,6 +454,7 @@ int mpp_h264_rtsp_init(mpp_h264_rtsp_t *streamer,
         return -1;
     }
 
+    /* Step 1: MPP 编码器初始化 */
     if (init_encoder(streamer) < 0) {
         mpp_h264_rtsp_deinit(streamer);
         return -1;
@@ -599,36 +467,15 @@ int mpp_h264_rtsp_init(mpp_h264_rtsp_t *streamer,
         return -1;
     }
 
-    rtsp_h264_server_config_t rtsp_cfg = {
-        .port = cfg->rtsp_port > 0 ? cfg->rtsp_port : 8554,
-        .path = cfg->rtsp_path ? cfg->rtsp_path : "live",
-        .fps = streamer->fps,
-        .extra_data = extra_data,
-        .extra_data_size = extra_data_size,
-        .request_idr = mpp_h264_rtsp_request_idr_cb,
-        .request_idr_opaque = streamer,
-    };
-
-    int ret = rtsp_h264_server_init(&streamer->rtsp_server, &rtsp_cfg);
-
-    if (ret < 0) {
-        free(extra_data);
-        mpp_h264_rtsp_deinit(streamer);
-        return -1;
-    }
-
-    h264_recorder_config_t recorder_cfg = {
-        .directory = cfg->record_dir ? cfg->record_dir : "./recordings",
-        .width = streamer->width,
-        .height = streamer->height,
-        .fps = streamer->fps,
-        .segment_duration_seconds = H264_RECORDER_DEFAULT_SEGMENT_SECONDS,
-        .codec_extra_data = extra_data,
-        .codec_extra_data_size = extra_data_size,
-        .storage_validator = cfg->recording_storage_validator,
-        .storage_validator_opaque = cfg->recording_storage_validator_opaque,
-    };
 #ifdef ENABLE_AUDIO_RECORDING
+    /* Step 2: FDK-AAC 初始化并取得 AudioSpecificConfig */
+    const uint8_t *audio_decoder_config = NULL;
+    size_t audio_decoder_config_size = 0;
+    uint32_t audio_frame_length = 0;
+    int audio_sample_rate = 0;
+    int audio_channels = 0;
+    int audio_bitrate = 0;
+
     if (cfg->audio_enabled) {
         audio_capture_config_t audio_cfg = {
             .device = cfg->audio_device ? cfg->audio_device
@@ -637,11 +484,10 @@ int mpp_h264_rtsp_init(mpp_h264_rtsp_t *streamer,
                                ? cfg->audio_sample_rate : 48000,
             .channels = cfg->audio_channels > 0 ? cfg->audio_channels : 1,
             .bitrate = cfg->audio_bitrate > 0 ? cfg->audio_bitrate : 64000,
-            .packet_callback = record_audio_packet,
+            .packet_callback = fanout_audio_packet,
             .packet_opaque = streamer,
         };
-        size_t decoder_config_size = 0;
-        const uint8_t *decoder_config;
+
         if (audio_capture_init(&streamer->audio_capture, &audio_cfg) < 0) {
             free(extra_data);
             LOG_ERROR("mpp_h264_rtsp: cannot initialize ALSA/FDK-AAC audio\n");
@@ -649,56 +495,108 @@ int mpp_h264_rtsp_init(mpp_h264_rtsp_t *streamer,
             return -1;
         }
         streamer->audio_enabled = 1;
-        decoder_config = audio_capture_decoder_config(
-            &streamer->audio_capture, &decoder_config_size);
-        recorder_cfg.audio.enabled = 1;
-        recorder_cfg.audio.sample_rate = audio_cfg.sample_rate;
-        recorder_cfg.audio.channels = audio_cfg.channels;
-        recorder_cfg.audio.bitrate = audio_cfg.bitrate;
-        recorder_cfg.audio.frame_length =
-            audio_capture_frame_length(&streamer->audio_capture);
-        if (!decoder_config || decoder_config_size == 0 ||
-            decoder_config_size >
-                sizeof(recorder_cfg.audio.decoder_config)) {
+
+        audio_decoder_config = audio_capture_decoder_config(
+            &streamer->audio_capture, &audio_decoder_config_size);
+        audio_frame_length = audio_capture_frame_length(&streamer->audio_capture);
+        audio_sample_rate = audio_cfg.sample_rate;
+        audio_channels = audio_cfg.channels;
+        audio_bitrate = audio_cfg.bitrate;
+    }
+#endif
+
+    /* Step 3: RTSP 双轨服务初始化 */
+    {
+        rtsp_h264_server_config_t rtsp_cfg = {
+            .port = cfg->rtsp_port > 0 ? cfg->rtsp_port : 8554,
+            .path = cfg->rtsp_path ? cfg->rtsp_path : "live",
+            .fps = streamer->fps,
+            .extra_data = extra_data,
+            .extra_data_size = extra_data_size,
+            .request_idr = mpp_h264_rtsp_request_idr_cb,
+            .request_idr_opaque = streamer,
+#ifdef ENABLE_AUDIO_RECORDING
+            .audio_enabled = cfg->audio_enabled,
+            .audio_sample_rate = audio_sample_rate,
+            .audio_channels = audio_channels,
+            .audio_frame_length = audio_frame_length,
+            .audio_decoder_config = audio_decoder_config,
+            .audio_decoder_config_size = audio_decoder_config_size,
+#endif
+        };
+
+        int ret = rtsp_h264_server_init(&streamer->rtsp_server, &rtsp_cfg);
+        if (ret < 0) {
             free(extra_data);
             mpp_h264_rtsp_deinit(streamer);
             return -1;
         }
-        memcpy(recorder_cfg.audio.decoder_config, decoder_config,
-               decoder_config_size);
-        recorder_cfg.audio.decoder_config_size = decoder_config_size;
     }
+
+    /* Step 4: fMP4 录像器初始化 */
+    {
+        h264_recorder_config_t recorder_cfg = {
+            .directory = cfg->record_dir ? cfg->record_dir : "./recordings",
+            .width = streamer->width,
+            .height = streamer->height,
+            .fps = streamer->fps,
+            .segment_duration_seconds = H264_RECORDER_DEFAULT_SEGMENT_SECONDS,
+            .codec_extra_data = extra_data,
+            .codec_extra_data_size = extra_data_size,
+            .storage_validator = cfg->recording_storage_validator,
+            .storage_validator_opaque = cfg->recording_storage_validator_opaque,
+        };
+#ifdef ENABLE_AUDIO_RECORDING
+        if (cfg->audio_enabled) {
+            recorder_cfg.audio.enabled = 1;
+            recorder_cfg.audio.sample_rate = audio_sample_rate;
+            recorder_cfg.audio.channels = audio_channels;
+            recorder_cfg.audio.bitrate = audio_bitrate;
+            recorder_cfg.audio.frame_length = audio_frame_length;
+            if (!audio_decoder_config || audio_decoder_config_size == 0 ||
+                audio_decoder_config_size >
+                    sizeof(recorder_cfg.audio.decoder_config)) {
+                free(extra_data);
+                mpp_h264_rtsp_deinit(streamer);
+                return -1;
+            }
+            memcpy(recorder_cfg.audio.decoder_config, audio_decoder_config,
+                   audio_decoder_config_size);
+            recorder_cfg.audio.decoder_config_size = audio_decoder_config_size;
+        }
 #endif
-    if (h264_recorder_init(&streamer->recorder, &recorder_cfg) < 0) {
-        free(extra_data);
-        LOG_ERROR("mpp_h264_rtsp: cannot initialize recording directory\n");
-        mpp_h264_rtsp_deinit(streamer);
-        return -1;
+        if (h264_recorder_init(&streamer->recorder, &recorder_cfg) < 0) {
+            free(extra_data);
+            LOG_ERROR("mpp_h264_rtsp: cannot initialize recording directory\n");
+            mpp_h264_rtsp_deinit(streamer);
+            return -1;
+        }
     }
     free(extra_data);
 
-    LOG_INFO("mpp_h264_rtsp: %dx%d@%d bitrate=%d stride=%dx%d\n",
+#ifdef ENABLE_AUDIO_RECORDING
+    /* Step 5: 启动 ALSA 音频线程（持续运行，独立于录像状态） */
+    if (streamer->audio_enabled) {
+        if (audio_capture_start(&streamer->audio_capture) < 0) {
+            LOG_ERROR("mpp_h264_rtsp: cannot start audio capture\n");
+            mpp_h264_rtsp_deinit(streamer);
+            return -1;
+        }
+    }
+#endif
+
+    LOG_INFO("mpp_h264_rtsp: %dx%d@%d bitrate=%d stride=%dx%d audio=%s\n",
             streamer->width,
             streamer->height,
             streamer->fps,
             streamer->bitrate,
             streamer->hor_stride,
-            streamer->ver_stride);
+            streamer->ver_stride,
+            streamer->audio_enabled ? "enabled" : "disabled");
 
     return 0;
 }
 
-/*
- * encode_one_packet
- * 从 MPP 编码器取一个 H.264 packet，并交给 RTSP/RTP 层发送。
- *
- * 参数:
- *   streamer MPP + RTSP 推流上下文。
- *
- * 返回值:
- *   0  表示取包流程完成；当前没有 packet 也返回 0。
- *  -1  表示 encode_get_packet 失败。
- */
 static int encode_one_packet(mpp_h264_rtsp_t *streamer)
 {
     MppPacket packet = NULL;
@@ -713,8 +611,9 @@ static int encode_one_packet(mpp_h264_rtsp_t *streamer)
 
     if (!packet) {
         if (debug) {
-            LOG_DEBUG("mpp_h264_rtsp: debug encode_get_packet returned no packet frames_in=%lu\n",
-                    streamer->frames_in);
+            LOG_DEBUG("mpp_h264_rtsp: debug encode_get_packet returned no packet "
+                      "frames_in=%lu\n",
+                      streamer->frames_in);
         }
         return 0;
     }
@@ -730,11 +629,10 @@ static int encode_one_packet(mpp_h264_rtsp_t *streamer)
     }
 
     if (debug) {
-        LOG_DEBUG("mpp_h264_rtsp: debug encode_get_packet packet len=%zu pos=%p frames_in=%lu output_intra=%d\n",
-                len,
-                pos,
-                streamer->frames_in,
-                output_intra);
+        LOG_DEBUG("mpp_h264_rtsp: debug encode_get_packet packet len=%zu pos=%p "
+                  "frames_in=%lu output_intra=%d pts=%lld\n",
+                  len, pos, streamer->frames_in, output_intra,
+                  (long long)packet_pts);
     }
     if (pos && len > 0) {
 #ifdef DEBUG
@@ -756,19 +654,6 @@ static int encode_one_packet(mpp_h264_rtsp_t *streamer)
     return 0;
 }
 
-/*
- * copy_nv12_to_mpp_buffer
- * 将采集得到的 NV12 数据复制到 MPP buffer；必要时按 hor/ver stride 补齐。
- *
- * 参数:
- *   streamer 推流上下文，提供输入宽高、stride 和 MPP frame_size。
- *   dst      MPP 输入 buffer 的用户态地址。
- *   frame    原始 NV12 帧。函数只读取 frame，不接管 frame->data 所有权。
- *
- * 返回值:
- *   0  表示复制成功。
- *  -1  表示输入帧大小不足。
- */
 static int copy_nv12_to_mpp_buffer(mpp_h264_rtsp_t *streamer,
                                    void *dst,
                                    const video_frame_t *frame)
@@ -782,17 +667,18 @@ static int copy_nv12_to_mpp_buffer(mpp_h264_rtsp_t *streamer,
 
     if (frame->size < compact_size) {
         LOG_ERROR("mpp_h264_rtsp: frame too small, got=%zu need_at_least=%zu\n",
-                frame->size,
-                compact_size);
+                frame->size, compact_size);
         return -1;
     }
 
     memset(dst, 0, streamer->frame_size);
 
     const uint8_t *src_y = frame->data;
-    const uint8_t *src_uv = frame->data + (size_t)streamer->width * (size_t)streamer->height;
+    const uint8_t *src_uv = frame->data +
+                            (size_t)streamer->width * (size_t)streamer->height;
     uint8_t *dst_y = (uint8_t *)dst;
-    uint8_t *dst_uv = dst_y + (size_t)streamer->hor_stride * (size_t)streamer->ver_stride;
+    uint8_t *dst_uv = dst_y +
+                      (size_t)streamer->hor_stride * (size_t)streamer->ver_stride;
 
     for (int row = 0; row < streamer->height; row++) {
         memcpy(dst_y + (size_t)row * (size_t)streamer->hor_stride,
@@ -809,18 +695,6 @@ static int copy_nv12_to_mpp_buffer(mpp_h264_rtsp_t *streamer,
     return 0;
 }
 
-/*
- * mpp_h264_rtsp_send_frame
- * 校验输入 NV12 帧，送入 MPP 编码器，并尝试取出一包 H.264 输出。
- *
- * 参数:
- *   streamer 已初始化的 MPP + RTSP 推流上下文。
- *   frame    要编码的 NV12 原始帧。函数只读取 frame，不接管 frame->data 所有权。
- *
- * 返回值:
- *   0  表示处理完成；没有播放客户端时会直接返回 0。
- *  -1  表示参数非法、输入格式不支持、buffer 申请失败或编码失败。
- */
 int mpp_h264_rtsp_send_frame(mpp_h264_rtsp_t *streamer,
                              const video_frame_t *frame)
 {
@@ -896,9 +770,10 @@ int mpp_h264_rtsp_send_frame(mpp_h264_rtsp_t *streamer,
                                 (RK_S64)frame->timestamp.tv_usec);
 
     if (mpp_h264_rtsp_take_debug_frame(streamer)) {
-        LOG_DEBUG("mpp_h264_rtsp: debug sending frame to encoder frames_in=%lu pts=%lld\n",
-                streamer->frames_in + 1,
-                (long long)(frame->monotonic_timestamp_us > 0
+        LOG_DEBUG("mpp_h264_rtsp: debug sending frame to encoder frames_in=%lu "
+                  "pts=%lld\n",
+                  streamer->frames_in + 1,
+                  (long long)(frame->monotonic_timestamp_us > 0
                     ? frame->monotonic_timestamp_us
                     : (int64_t)frame->timestamp.tv_sec * 1000000LL +
                           frame->timestamp.tv_usec));
@@ -920,13 +795,7 @@ int mpp_h264_rtsp_send_frame(mpp_h264_rtsp_t *streamer,
 
 /*
  * mpp_h264_rtsp_deinit
- * 按依赖顺序释放 RTSP 服务、编码配置、buffer group 和 MPP 上下文。
- *
- * 参数:
- *   streamer 要释放的 MPP + RTSP 推流上下文。传入 NULL 时函数直接返回。
- *
- * 返回值:
- *   无。
+ * 退出时先停止音频线程，确保回调不再访问已销毁的 RTSP 或录像对象。
  */
 void mpp_h264_rtsp_deinit(mpp_h264_rtsp_t *streamer)
 {
@@ -934,13 +803,18 @@ void mpp_h264_rtsp_deinit(mpp_h264_rtsp_t *streamer)
         return;
     }
 
-    rtsp_h264_server_deinit(&streamer->rtsp_server);
 #ifdef ENABLE_AUDIO_RECORDING
+    /* 先停止音频采集线程，确保回调不会访问即将销毁的 RTSP/recorder */
     if (streamer->audio_enabled) {
         audio_capture_deinit(&streamer->audio_capture);
         streamer->audio_enabled = 0;
     }
 #endif
+
+    /* RTSP 服务停止（会 join 所有 sender 线程） */
+    rtsp_h264_server_deinit(&streamer->rtsp_server);
+
+    /* 录像器清理 */
     h264_recorder_deinit(&streamer->recorder);
 
     if (streamer->idr_mutex_initialized) {
@@ -955,64 +829,41 @@ void mpp_h264_rtsp_deinit(mpp_h264_rtsp_t *streamer)
     deinit_encoder(streamer);
 }
 
-/*
- * mpp_h264_rtsp_frames_in
- * 返回累计送入编码器的帧数。
- *
- * 参数:
- *   streamer MPP + RTSP 推流上下文。
- *
- * 返回值:
- *   累计送入编码器的帧数；streamer 为 NULL 时返回 0。
- */
 unsigned long mpp_h264_rtsp_frames_in(const mpp_h264_rtsp_t *streamer)
 {
     return streamer ? streamer->frames_in : 0;
 }
 
-/*
- * mpp_h264_rtsp_packets_out
- * 返回编码器输出 packet 的累计数量。
- *
- * 参数:
- *   streamer MPP + RTSP 推流上下文。
- *
- * 返回值:
- *   累计输出的 H.264 packet 数；streamer 为 NULL 时返回 0。
- */
 unsigned long mpp_h264_rtsp_packets_out(const mpp_h264_rtsp_t *streamer)
 {
     return streamer ? streamer->packets_out : 0;
 }
 
-/*
- * mpp_h264_rtsp_encode_errors
- * 返回编码或输入格式错误次数。
- *
- * 参数:
- *   streamer MPP + RTSP 推流上下文。
- *
- * 返回值:
- *   编码或输入格式错误累计次数；streamer 为 NULL 时返回 0。
- */
 unsigned long mpp_h264_rtsp_encode_errors(const mpp_h264_rtsp_t *streamer)
 {
     return streamer ? streamer->encode_errors : 0;
 }
 
-/*
- * mpp_h264_rtsp_rtp_packets_sent
- * 透传底层 RTSP 服务的 RTP 发包统计。
- *
- * 参数:
- *   streamer MPP + RTSP 推流上下文。
- *
- * 返回值:
- *   底层 RTSP 服务累计发送的 RTP 包数；streamer 为 NULL 时返回 0。
- */
 unsigned long mpp_h264_rtsp_rtp_packets_sent(const mpp_h264_rtsp_t *streamer)
 {
     return streamer ? rtsp_h264_server_rtp_packets_sent(&streamer->rtsp_server) : 0;
+}
+
+unsigned long mpp_h264_rtsp_audio_rtp_packets_sent(const mpp_h264_rtsp_t *streamer)
+{
+    return streamer ? rtsp_h264_server_audio_rtp_packets_sent(&streamer->rtsp_server) : 0;
+}
+
+unsigned long mpp_h264_rtsp_audio_rtp_bytes_sent(const mpp_h264_rtsp_t *streamer)
+{
+    return streamer ? rtsp_h264_server_audio_rtp_bytes_sent(&streamer->rtsp_server) : 0;
+}
+
+unsigned long mpp_h264_rtsp_audio_rtp_dropped(const mpp_h264_rtsp_t *streamer)
+{
+    /* audio_packets_dropped is on the server struct, but not yet exposed via a public getter.
+     * Access it directly for now — the streamer struct is fully defined in the header. */
+    return streamer ? streamer->rtsp_server.audio_packets_dropped : 0;
 }
 
 int mpp_h264_rtsp_clients_snapshot(mpp_h264_rtsp_t *streamer,

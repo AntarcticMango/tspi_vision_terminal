@@ -142,6 +142,11 @@ static void sync_recording_stats(http_media_control_context_t *context)
             audio.pcm_frames, audio.aac_packets, audio.aac_bytes,
             audio.xruns, audio.read_errors, audio.encode_errors,
             audio.device, audio.last_error);
+        app_stats_update_audio_rtp(
+            context->stats,
+            mpp_h264_rtsp_audio_rtp_packets_sent(context->streamer),
+            mpp_h264_rtsp_audio_rtp_bytes_sent(context->streamer),
+            mpp_h264_rtsp_audio_rtp_dropped(context->streamer));
     }
 #endif
 }
@@ -1271,6 +1276,14 @@ int main(int argc, char *argv[])
                                mpp_h264_rtsp_packets_out(&rtsp_streamer),
                                mpp_h264_rtsp_encode_errors(&rtsp_streamer),
                                mpp_h264_rtsp_rtp_packets_sent(&rtsp_streamer));
+#ifdef ENABLE_AUDIO_RECORDING
+                if (args.audio_requested) {
+                    pos += snprintf(line + pos, sizeof(line) - pos,
+                                   " artp=%lu artp_drop=%lu",
+                                   mpp_h264_rtsp_audio_rtp_packets_sent(&rtsp_streamer),
+                                   mpp_h264_rtsp_audio_rtp_dropped(&rtsp_streamer));
+                }
+#endif
             }
 #endif
 

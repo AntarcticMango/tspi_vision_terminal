@@ -462,7 +462,7 @@ static void handle_status(http_control_server_t *server, int fd)
              "  \"queue\": {\"depth\": %d, \"dropped\": %lu},\n"
              "  \"encode\": {\"enabled\": %s, \"frames_in\": %lu, \"packets_out\": %lu, \"errors\": %lu},\n"
              "  \"rtsp\": {\"enabled\": %s, \"active_clients\": %d, \"playing_clients\": %d, \"max_clients\": %d},\n"
-             "  \"rtp\": {\"packets_sent\": %lu},\n"
+             "  \"rtp\": {\"packets_sent\": %lu, \"audio_packets_sent\": %lu, \"audio_bytes_sent\": %lu, \"audio_dropped\": %lu},\n"
              "  \"system\": {\"cpu_valid\": %s, \"cpu_usage_percent\": %.2f, \"memory_valid\": %s, \"memory_available_bytes\": %llu, \"memory_total_bytes\": %llu, \"network_valid\": %s, \"network_download_bytes_per_second\": %.2f, \"network_upload_bytes_per_second\": %.2f},\n"
              "  \"storage\": {\"sd_mounted\": %s, \"sd_mount_point\": \"%s\", \"recording_location\": \"%s\", \"safe_eject_available\": %s, \"total_bytes\": %llu, \"available_bytes\": %llu, \"used_percent\": %.2f, \"full_policy\": \"%s\", \"minimum_free_bytes\": %llu, \"space_warning\": %s, \"stopped_by_space\": %s},\n"
              "  \"audio\": {\"enabled\": %s, \"connected\": %s, \"capturing\": %s, \"device\": \"%s\", \"codec\": \"%s\", \"sample_rate\": %d, \"channels\": %d, \"bitrate\": %d, \"pcm_frames\": %lu, \"aac_packets\": %lu, \"aac_bytes\": %lu, \"xruns\": %lu, \"read_errors\": %lu, \"encode_errors\": %lu, \"last_error\": \"%s\"},\n"
@@ -477,6 +477,8 @@ static void handle_status(http_control_server_t *server, int fd)
              s.encode_packets_out, s.encode_errors,
              s.rtsp_enabled ? "true" : "false", clients.active_clients,
              clients.playing_clients, clients.capacity, s.rtp_packets_sent,
+             s.audio_rtp_packets_sent, s.audio_rtp_bytes_sent,
+             s.audio_rtp_dropped,
              system.cpu_valid ? "true" : "false", system.cpu_usage_percent,
              system.memory_valid ? "true" : "false",
              (unsigned long long)system.memory_available_bytes,
@@ -542,12 +544,18 @@ static void handle_clients(http_control_server_t *server, int fd)
         const rtsp_h264_client_info_t *client = &snapshot.clients[i];
         written = snprintf(body + used, sizeof(body) - used,
                            "%s{\"ip\":\"%s\",\"rtsp_port\":%u,\"session\":\"%s\","
-                           "\"state\":\"%s\",\"rtp_port\":%u,\"rtp_packets_sent\":%lu,"
-                           "\"connected_at_unix\":%lld,\"connected_seconds\":%.3f}",
+                           "\"state\":\"%s\",\"rtp_port\":%u,"
+                           "\"audio_rtp_port\":%u,"
+                           "\"rtp_packets_sent\":%lu,"
+                           "\"audio_rtp_packets_sent\":%lu,"
+                           "\"connected_at_unix\":%lld,"
+                           "\"connected_seconds\":%.3f}",
                            i ? "," : "", client->ip,
                            (unsigned int)client->rtsp_port, client->session_id,
-                           client->state, (unsigned int)client->rtp_port,
-                           client->rtp_packets_sent,
+                           client->state, (unsigned int)client->video_rtp_port,
+                           (unsigned int)client->audio_rtp_port,
+                           client->video_rtp_packets_sent,
+                           client->audio_rtp_packets_sent,
                            (long long)client->connected_at_unix,
                            client->connected_seconds);
         if (written < 0 || (size_t)written >= sizeof(body) - used) {
